@@ -3,6 +3,140 @@
 Notes on merged features that have no release page yet. `/worca-changelog` folds
 them into the next page and empties this file.
 
+## Chat moments
+
+**A long chat now has a tick for each message you sent, at the left edge of the conversation.**
+
+Point at a tick and a card shows your message, the first three lines of the reply and, when that turn has a card that asks for something or stands for work, its state. An amber tick has something waiting for you; a red tick has a failure. Click a tick to bring its message to the top of the view, or press **[** and **]** to step to the previous or the next one.
+
+Moments are read from the chat as it is saved, so the chats you already have get them, and they are the same after a reload. The ticks show on the Chat page only: not in the Ask worca dock, a design's chat or the Workflows chat, and not in a window 760px wide or less.
+
+Chips: Chat
+
+Read it: [Chat basics](../chat-basics.md#move-through-a-long-chat)
+
+Pull requests (add each number when it opens):
+
+- Chat moments (#1736)
+
+## A run's agents write memory themselves
+
+**A run's agents now write memory themselves: no approval.**
+
+After each step of a run on this machine, the notes its agents added, changed or emptied go straight into memory, stamped with the run. The run's log names each one. With team memory on, a project note is shared and an emptied shared note leaves the team, with no click. The secret check still stops a push.
+
+A run in a sandbox (Docker or E2B) still proposes its notes. They wait under **Waiting for approval** on the Memory page, with the proposals older runs left, and you approve or reject each one as before.
+
+History keeps the last 20 snapshots of each scope, and each step of a run that changes a note takes one first. **Restore** puts the whole scope back as it was at a snapshot, so it also removes the notes written since. A full scope refuses new notes until a defragment, and a repeating schedule can run the defragment with no one there.
+
+Chips: Memory · Runs · Team memory
+
+Read it: [Memory](../memory.md#what-runs-write)
+
+Pull requests (add each number when it opens):
+
+- A run's agents write memory themselves
+
+## Vault commands need your own terminal
+
+**worca secrets export, reset and ack now run only in a terminal, after you type a word they show.**
+
+There is no --yes. No variable turns this off. A script, a pipe or an agent is refused.
+
+Chat's command check also reads commands without their quotes. It refuses a command that builds itself at run time and names the key store or Worca's CLI.
+
+The vault is at-rest encryption, not a sandbox.
+
+Chips: Security · CLI · Chat
+
+Read it: [Secrets and the vault](../secrets.md#terminal-only-commands)
+
+Pull requests (add each number when it opens):
+
+- Vault commands need your own terminal (#1650)
+
+## Container fixes from the first real runs
+
+**The security setups ran in real containers for the first time. These are the fixes.**
+
+The shared instance needs a Linux Docker host. Docker Desktop does not enforce who owns a secret file. Agents could read them there. Worca now opens each secret file as an agent user at start. If that read works, Worca refuses to start and says why.
+
+The hardened box asks about the proxy login again. The sidecar tests the proxy first. A 407 asks "Log in now?". A pass asks nothing. Scripts use `--proxy-user` or `--no-proxy-login`.
+
+`worca container` reads `WORCA_PORT`, `WORCA_TAG` and the project name as compose does. A value in the shell wins over `.env`.
+
+A `compose.override.yml` in the container folder is part of every call. A proxy command no longer restarts the sidecar.
+
+The image has no `VOLUME` line any more. Restarting the box leaves no anonymous volumes behind. In the hardened box the unused folders are no longer world-writable.
+
+`worca container build` in the hardened box reads the projects inside the box. A stopped box gets a clear message. What the box sends back is checked again before anything is built, and Worca asks first.
+
+The agent guardrails now also block `/var/run/secrets`. It is the same folder as `/run/secrets`.
+
+Chips: Security · Container · Hardened box · Shared instance
+
+Read it: [Shared instance](../shared-instance.md), [Hardened box](../hardened-box.md), [Project environment spec](../environment-spec.md)
+
+Pull requests (add each number when it opens):
+
+- Container fixes from the first real runs (#1643)
+
+## Keep saved keys in a secret vault
+
+**Worca can encrypt the keys it saves. The key that opens them stays in your OS key store.**
+
+This is a Labs flag: Secret vault. It is off by default.
+
+Turn it on, and provider and model keys go into one encrypted file. So do MCP secrets, plugin secrets and the proxy login.
+
+Settings › General has a Secret vault card. It shows the state and the key store. It counts what is in the vault, by kind. It never shows a key.
+
+Turn on checks the key store first. Then it moves the keys saved in files. Check now tests the key store again. Reset starts over when the vault cannot be opened.
+
+The setup assistant offers the vault on the Model access step. So does worca setup. Detection asks the key store nothing.
+
+Chat can read the vault's state and counts. It never sees a key.
+
+The vault protects copies of your files. It is not a sandbox. An agent that runs as you can still reach the key store.
+
+In a container the vault does nothing. The egress sidecar keeps the proxy login. The credential broker keeps the model key.
+
+Chips: Security · Settings · Setup assistant · Labs
+
+Read it: [Secrets and the vault](../secrets.md)
+
+Pull requests (add each number when it opens):
+
+- Secret vault handling (#1521)
+
+## Ask Worca knows your security setup
+
+**Chat now answers questions about sandboxes and security setups. It can change a project's sandbox with a card.**
+
+Every chat message carries one security line. It names the setup, the broker, agent users, the network, the proxy login and the default execution environment.
+
+Ask "is this run sandboxed?". Chat reads the same rows as the Security card. It says which sandboxes are ready, and why one is not. It shows the slots in use and the wait limit.
+
+A run card that asks for Docker or E2B checks it first. When Docker is not running, Chat says so and offers Local.
+
+Chat reads a sandbox run's state. It sees a run waiting for a slot, the image build, the answer-by time and the files held for review.
+
+New cards set a project's environment spec, build its template or image, and set its sandbox network. You apply each one.
+
+Chat can change the Docker limits and resources in Settings, with Revert.
+
+Chat says exactly what a setup protects. It never claims "no secrets". It never changes the broker, agent users, the allow-list or the base image.
+
+Chat can no longer read the proxy login file, Docker secrets or the egress sidecar's data. In the hardened box it adds projects by cloning only.
+
+Chips: Chat · Security · Sandbox
+
+Read it: [Chat](../chat.md#security-and-sandboxes), [Security overview](../security-overview.md), [Environment spec](../environment-spec.md)
+
+Pull requests (add each number when it opens):
+
+- Ask Worca knows the security setups (#1619)
+
 ## See how Worca is protected, and change it from the UI
 
 **Worca now shows how it is set up. The security setups need no settings.json editing.**
@@ -198,6 +332,26 @@ Read it: [E2B](../e2b.md)
 Pull requests (add each number when it opens):
 
 - Run a pipeline's agents in a remote E2B sandbox (#826)
+
+## Chat offers only installed engines
+
+**The model picker no longer lists an engine that is not on this machine.**
+
+Claude Code, Codex, Copilot CLI, Gemini CLI, Qwen Code, Goose and OpenCode appear in Chat's model picker only when their program is installed. A new chat starts on your Chat engine when it is installed, else on the first engine that is. A chat already on a missing engine keeps its model, marked *not installed* with the reason, and its models are led by a **Set up** row for that engine.
+
+An engine that is not installed is listed at the foot of **More harnesses** instead, dimmed and marked *not installed*, and its row opens that engine's setup docs; Claude Code's opens Connect Claude Code. So with only one engine installed, the picker still shows how to add another.
+
+When no engine is installed, the model button says **Set up a harness**, and its menu lists the engines to set up. A Claude chat sent while Claude Code is missing says "Claude Code is not installed", with the path it looked for, instead of "The endpoint was unreachable", with a **Set up…** link to the same dialog.
+
+The picker shows each engine's mark next to its name, as the model button does.
+
+Chips: Chat · Models
+
+Read it: [Models › Chat](../models.md#chat)
+
+Pull requests (add each number when it opens):
+
+- Chat: offer only installed engines (#1612)
 
 ## Steady command rows in Chat
 

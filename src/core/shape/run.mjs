@@ -11,7 +11,9 @@ import { normalizeOutline, normalizeEdits, applyOutlineEdits, sliceRequirementId
 import { normalizePicks } from '../../shared/review/findings.mjs';
 import { validateDecisionPicks } from '../../shared/review/decisions.mjs';
 import { splitRulesOptions, shaperSmallRunsOn } from './small-runs.mjs';
-import { answererProfileFor } from '../settings.mjs';
+import { answererProfileFor, guidePrefsFor } from '../settings.mjs';
+import { listMessages, getThread } from '../ask/store.mjs';
+import { storySourceOf, STORY_SWITCH_BLOCK } from '../../shared/shape/story.mjs';
 import { splitApprovable, splitRefusedMessage } from './split-step.mjs';
 
 export const PLAN_ASK_KIND = 'plan';
@@ -43,12 +45,19 @@ const count = (v, min) => Number.isInteger(v) && v >= min;
 /** Small runs C5 (D15): shape.verify of a Verifier ticket (src/core/shape/verifier.mjs startVerifyCheck); null when malformed. */
 function normalizeVerifyRef(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const { featureId, round, fixCycles, extra = 0, owned, head } = raw;
+  const { featureId, round, fixCycles, extra = 0, owned, head, texts, shipped } = raw;
   if (typeof featureId !== 'string' || !featureId || !count(round, 1) || !count(fixCycles, 0) || !count(extra, 0)) return null;
   if (!Array.isArray(owned) || !owned.every((id) => typeof id === 'string' && id)) return null;
   if (!head || typeof head !== 'object' || typeof head.pipelineId !== 'string' || !head.pipelineId
     || !(head.index === null || count(head.index, 1))) return null;
-  return { featureId, round, fixCycles, extra, owned: [...owned], head: { index: head.index, pipelineId: head.pipelineId } };
+  // Slice 8 (D11): the texts the gate offers for a change, and the gaps shipped earlier in the series. Kept only when given.
+  if (texts !== undefined && (!texts || typeof texts !== 'object' || Array.isArray(texts)
+    || !Object.values(texts).every((t) => typeof t === 'string'))) return null;
+  if (shipped !== undefined && (!Array.isArray(shipped)
+    || !shipped.every((g) => g && typeof g.id === 'string' && g.id && typeof g.reason === 'string'))) return null;
+  return { featureId, round, fixCycles, extra, owned: [...owned], head: { index: head.index, pipelineId: head.pipelineId },
+    ...(texts !== undefined ? { texts: { ...texts } } : {}),
+    ...(shipped !== undefined ? { shipped: shipped.map(({ id, reason }) => ({ id, reason })) } : {}) };
 }
 
 export const isShapeWorkflowId = (id) => id === SHAPE_WORKFLOW_ID || id === SHAPE_UX_WORKFLOW_ID || SHAPE_REQ_WORKFLOW_IDS.includes(id)
@@ -140,12 +149,44 @@ export function resolveShapeRequest({ shape, workflowId }, { internal = false, p
  * started without a lead (the API, the CLI, a re-plan) leads as `person`'s saved lead, else Product; nothing is asked.
  * Only a run with a Requirements step takes it; a small run or a slice ticket keeps its shape as fired. `deps` are test seams.
  */
-export function resolveShapeStart({ shape, workflowId }, { internal = false, person = null, deps = {} } = {}) {
+export function resolveShapeStart({ shape, workflowId }, { internal = false, person = null, askLink = null, deps = {} } = {}) {
   const smallRuns = (deps.smallRunsOn || shaperSmallRunsOn)();
   const req = resolveShapeRequest({ shape, workflowId }, { internal, smallRuns });
-  if (!req.ok || !smallRuns || !req.shape || req.shape.lead !== undefined || req.shape.slice || !shapeRequirementsEligible(req.shape)) return req;
+  if (!req.ok || !smallRuns || !req.shape || req.shape.lead !== undefined || req.shape.slice || !shapeRequirementsEligible(req.shape)) {
+    return withRefine(req, { smallRuns, internal, person, askLink, deps });
+  }
   const lead = (deps.profileFor || answererProfileFor)(person, { smallRuns }).lead || 'product';
-  return resolveShapeRequest({ shape: { ...(shape || {}), lead }, workflowId }, { internal, smallRuns });
+  return withRefine(resolveShapeRequest({ shape: { ...(shape || {}), lead }, workflowId }, { internal, smallRuns }),
+    { smallRuns, internal, person, askLink, deps });
+}
+
+/** Refiner reads after Send (C1): `shape.refine = { text, role }`, the chat card's sent message, set only here and only
+ *  for a non-internal chat-card start of a planning shape with the person's Refiner switch on, from a thread the starter
+ *  owns (an ownerless or 'local' thread, or one `person` created): a start linked to another person's card reads nothing. */
+function withRefine(req, { smallRuns, internal, person, askLink, deps }) {
+  const s = req.ok ? req.shape : null;
+  if (!s || !smallRuns || internal || !askLink?.threadId || !askLink?.cardId || s.slice || s.replaces || s.verify) return req;
+  if (!(deps.guideOn || ((p) => guidePrefsFor(p).on))(person)) return req;
+  let owner;
+  try { owner = (deps.threadOf || getThread)(askLink.threadId)?.createdBy || null; } catch { return req; }
+  if (owner && owner !== 'local' && owner !== person) return req;
+  const source = storySourceOf((deps.messagesOf || listMessages)(askLink.threadId), askLink.cardId, { sentOn: true });
+  // `reader` is the person checked here, the key a Skip or a switch-off of this read is matched against.
+  return source ? { ...req, shape: { ...s, refine: { ...source, reader: person ?? null } } } : req;
+}
+
+/** The Refiner switch as the server holds it when a chat message is sent: true only with `shaperSmallRuns` on and
+ *  `person`'s saved switch on. Never throws (an error counts as off). `deps` are test seams. */
+export function refineSwitchAtSend(person, deps = {}) {
+  try {
+    return (deps.smallRunsOn || shaperSmallRunsOn)() === true
+      && (deps.guideOn || ((p) => guidePrefsFor(p).on))(person) === true;
+  } catch { return false; }
+}
+
+/** The blocks a sent user row carries for the switch: the stamp when it was on at Send, none for off or an event turn. */
+export function storySwitchBlocks(on, synthetic) {
+  return on === true && !synthetic ? [STORY_SWITCH_BLOCK] : [];
 }
 
 /** The `plan` ask's validator (RunHarness.answer → 422 on {ok:false}). `conflicts` are the asked round's conflicts:

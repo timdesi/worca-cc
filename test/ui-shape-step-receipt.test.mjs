@@ -54,6 +54,20 @@ for (const [name, pq, payload, opts, want] of ROWS) {
   });
 }
 
+test('Effort, flag on: the Start step\'s receipt reads "Effort: …"', async () => {
+  const { JSDOM } = await import('jsdom');
+  const had = Object.hasOwn(globalThis, 'document');
+  const prev = globalThis.document;
+  try {
+    // stepReceipt takes no document: it reads the page's.
+    globalThis.document = new JSDOM('<!doctype html><html data-flags="shaperSmallRuns"><body></body></html>').window.document;
+    assert.equal(stepReceipt(CARE, { care: { position: 'thorough' } }), "Effort: Thorough · Worca's pick");
+    assert.equal(stepReceipt(CARE, { care: { position: 'lean' } }), 'Effort: Lean · your choice · Worca recommended Thorough');
+    globalThis.document = new JSDOM('<!doctype html><body></body>').window.document;
+    assert.equal(stepReceipt(CARE, { care: { position: 'thorough' } }), "Care: Thorough · Worca's pick");
+  } finally { if (had) globalThis.document = prev; else delete globalThis.document; }
+});
+
 test('stepReceipt: a non-shaping Clarify and a missing question have no step name (today\'s wording)', () => {
   assert.equal(stepReceipt(CLARIFY, TWO), null);
   assert.equal(stepReceipt(CLARIFY, TWO, { shaping: false }), null);
@@ -169,4 +183,57 @@ test('C3: a stop\'s receipt is its answered line (stopDoneText), and the log rea
   assert.equal(stepReceipt(pq, { decision: 'another' }), stopDoneText(stop, { decision: 'another' }));
   const log = buildDecisionLog({ sliced: true, runs: [{ index: 8, events: [stepReceipt(pq, { decision: 'continue' })] }] });
   assert.deepEqual(log.map((r) => [r.run, r.text]), [[8, 'accepted as is · decided by you']]);
+});
+
+// ── The story's counts on the Start step's receipt ──────────────────────────────────────────────────────────────────
+const storyPart = (id, text, by = 'refiner') => ({ id, label: id, text, by });
+const storyGone = (id, by = 'refiner') => ({ id, label: id, by });
+const careWith = (story) => ({ ...CARE, care: { ...CARE.care, story } });
+const FOUR_ONE_ONE = { revision: 3, register: 'technical', size: 'small',
+  parts: [storyPart('who', 'Only me.', 'person'), storyPart('what', '<img src=x onerror=alert(1)>'), storyPart('trigger', 'Mondays.')],
+  removed: [storyGone('done', 'person')] };
+const UNCHANGED = { revision: 1, register: 'technical',
+  parts: ['who', 'what', 'trigger', 'done'].map((id) => storyPart(id, `About ${id}.`)), removed: [] };
+/** Runs `fn` on a page whose <html> carries `flags` ('' for none): stepReceipt reads the page's document. */
+async function onPage(flags, fn) {
+  const { JSDOM } = await import('jsdom');
+  const had = Object.hasOwn(globalThis, 'document');
+  const prev = globalThis.document;
+  try {
+    globalThis.document = new JSDOM(`<!doctype html><html data-flags="${flags}"><body></body></html>`).window.document;
+    return fn();
+  } finally { if (had) globalThis.document = prev; else delete globalThis.document; }
+}
+
+test('R-po-6: care with a 4/1/1 story and the flag on returns the Effort line · Story: 3 parts, 1 changed by you, 1 open', () => onPage('shaperSmallRuns', () => {
+  assert.equal(stepReceipt(careWith(FOUR_ONE_ONE), { care: { position: 'thorough' } }),
+    "Effort: Thorough · Worca's pick · Story: 3 parts, 1 changed by you, 1 open");
+  assert.equal(stepReceipt(careWith(FOUR_ONE_ONE), { care: { position: 'lean' } }),
+    'Effort: Lean · your choice · Worca recommended Thorough · Story: 3 parts, 1 changed by you, 1 open');
+}));
+
+test('R-po-6: nothing changed or removed returns · Story: 4 parts', () => onPage('shaperSmallRuns', () => {
+  assert.equal(stepReceipt(careWith(UNCHANGED), { care: { position: 'thorough' } }), "Effort: Thorough · Worca's pick · Story: 4 parts");
+}));
+
+test('R-sec-3: the receipt holds counts only, never a part\'s text, and the latest re-emitted frame wins', () => onPage('shaperSmallRuns', () => {
+  const got = stepReceipt(careWith(FOUR_ONE_ONE), { care: { position: 'thorough' } });
+  assert.match(got, /· Story: 3 parts, 1 changed by you, 1 open$/);
+  assert.doesNotMatch(got, /<|img|onerror|Only me|Mondays/);
+  // An edit re-emits care-1 with the new story: the receipt noted from that frame counts it.
+  noteAnswer('run-story', careWith(UNCHANGED), { care: { position: 'thorough' } });
+  noteAnswer('run-story', careWith(FOUR_ONE_ONE), { care: { position: 'thorough' } });
+  assert.equal(namedAnswer('run-story', 'care-1').text, "Effort: Thorough · Worca's pick · Story: 3 parts, 1 changed by you, 1 open");
+  forgetAnswer('run-story', 'care-1');
+}));
+
+test('R-arch-10: flag off, or no story, returns the care record line only', async () => {
+  await onPage('', () => {
+    assert.equal(stepReceipt(careWith(FOUR_ONE_ONE), { care: { position: 'thorough' } }), "Care: Thorough · Worca's pick");
+  });
+  await onPage('shaperSmallRuns', () => {
+    for (const story of [undefined, null, {}, { revision: 0, parts: UNCHANGED.parts }, { revision: 1, parts: [], removed: [] }]) {
+      assert.equal(stepReceipt(careWith(story), { care: { position: 'thorough' } }), "Effort: Thorough · Worca's pick", JSON.stringify(story));
+    }
+  });
 });

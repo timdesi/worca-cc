@@ -93,8 +93,9 @@ export function statusSplit(m, { stageBar = false } = {}) {
 }
 
 /** Paint the run page's state line into `host` (idempotent): the dot or symbol, the state word and the step. Its nodes
- *  are built once, so a live repaint never takes the focus off a line that links to the questions. */
-export function paintStateLine(host, m, { stageBar = false } = {}) {
+ *  are built once, so a live repaint never takes the focus off a line that links to the questions.
+ *  `rest` (issue 1692, a finished run whose card has a route): the line also says the reason the card would. */
+export function paintStateLine(host, m, { stageBar = false, rest = false } = {}) {
   if (!host || !m) return;
   const doc = host.ownerDocument;
   if (!host.__sl) {
@@ -107,7 +108,8 @@ export function paintStateLine(host, m, { stageBar = false } = {}) {
   const { dot, word, step } = host.__sl;
   const sp = statusSplit(m, { stageBar });
   paintStatusDot(dot, m);
-  const said = sp.step ? `${SEP}${sp.step}` : '';
+  const after = [sp.step, rest ? sp.rest : ''].filter(Boolean).join(SEP);
+  const said = after ? `${SEP}${after}` : '';
   if (word.textContent !== sp.head) word.textContent = sp.head;
   if (step.textContent !== said) step.textContent = said;
   step.hidden = !said;
@@ -130,8 +132,9 @@ export function kindLabel(row) {
 /** Paint the status block into `host` (idempotent): dot or symbol, status text, group bar, current run bar.
  *  `hold` (the group page, slice 3): a live group's member between runs keeps the last bar, edge still.
  *  `lead: false` (the run pages): the state line under the title already shows the dot, the word and the step, so the
- *  block shows only statusSplit's `rest`, and no head at all when nothing is left. The data-* facts stay whole. */
-export function paintRunStatus(host, m, { hold = false, lead = true } = {}) {
+ *  block shows only statusSplit's `rest`, and no head at all when nothing is left. The data-* facts stay whole.
+ *  `rest: false` (issue 1692): the state line says the rest too, so the block keeps only its bars and role rows. */
+export function paintRunStatus(host, m, { hold = false, lead = true, rest = true, detailHref } = {}) {
   if (!host || !m) return;
   const doc = host.ownerDocument;
   if (!host.__rs) {
@@ -155,6 +158,8 @@ export function paintRunStatus(host, m, { hold = false, lead = true } = {}) {
   host.dataset.state = m.state;
   host.dataset.word = m.word;
   host.dataset.line = m.line;
+  // A run whose PR status is unknown keeps the internal ready state: readers of the card (the chat's anchors) ask this.
+  if (m.prUnknown) host.dataset.prUnknown = 'true'; else delete host.dataset.prUnknown;
   const g = isGroup(m);
   const cur = g ? m.current : m;
   const show = barShows(cur);
@@ -162,12 +167,27 @@ export function paintRunStatus(host, m, { hold = false, lead = true } = {}) {
   const st = statusText(m, { stageBar: !g && show });
   host.dataset.text = st.text;                       // the one-line "State · detail" (lists and tests read this form)
   if (word.textContent !== st.head) word.textContent = st.head;
-  const said = lead ? st.detail : statusSplit(m, { stageBar: !g && show }).rest;
-  detail.textContent = said;
-  detail.title = said;                                // clamped at 2 lines: the full text on hover
-  detail.hidden = !said;
+  const said = lead ? st.detail : rest ? statusSplit(m, { stageBar: !g && show }).rest : '';
+  if (typeof detailHref === 'string') {
+    // Slice 7 (D7): the status is one link (the hold's reason, to the Ship card); no title opens over it.
+    let link = host.__rs.link;
+    if (!link || link.parentElement !== detail) {
+      link = host.__rs.link = textEl(doc, 'a', 'run-status-link', '');
+      detail.replaceChildren(link);
+    }
+    if (link.getAttribute('href') !== detailHref) link.setAttribute('href', detailHref);
+    if (link.textContent !== (st.line || st.text)) link.textContent = st.line || st.text;
+    detail.removeAttribute('title');
+    detail.hidden = false;
+    word.hidden = true;
+  } else {
+    if (host.__rs.link) { host.__rs.link = null; detail.hidden = true; }   // the checkpoint's attribute order again
+    detail.textContent = said;
+    detail.title = said;                              // clamped at 2 lines: the full text on hover
+    detail.hidden = !said;
+    word.hidden = !lead;
+  }
   dot.hidden = !lead;
-  word.hidden = !lead;
   head.hidden = !lead && !said;
   if (groupBarShows(m)) {
     paintChainBar(group, { total: m.progress.total, fraction: m.progress.fraction, text: `${m.count.done} done` });
@@ -287,8 +307,9 @@ export function memberStatusText(m) {
  *  (A13, spec §3.4): each row is title over status, then PR, cost and a quiet chevron, with the title link stretched
  *  over the row. `checks` (the chat card's feature) maps a member's key to its Requirements check: that row gets the
  *  check's fold under its status line. `oneLine` (Shaper's one card): the status sits right of the title on the same
- *  line, as a short state (`.run-member-state`), with no second line under the title. */
-export function renderMemberRows(doc, row, { checks, oneLine = false, shortState = null, status = null, buildsOn = null } = {}) {
+ *  line, as a short state (`.run-member-state`), with no second line under the title. `suffix(mb)` → an element or
+ *  null, drawn right after the title; without it nothing new is drawn. */
+export function renderMemberRows(doc, row, { checks, oneLine = false, shortState = null, status = null, buildsOn = null, suffix = null } = {}) {
   const ol = doc.createElement('ol');
   ol.className = oneLine ? 'run-members is-table is-one-line' : 'run-members is-table';
   const items = [...(row.planning && row.planning.model ? [{ ...row.planning, isPlanning: true }] : []), ...(row.members || [])];
@@ -322,7 +343,11 @@ export function renderMemberRows(doc, row, { checks, oneLine = false, shortState
     if (m.pr && !m.pr.pending) pr.append(prChip(doc, m.pr, { link: true }));
     const num = textEl(doc, 'span', 'run-member-num', unnumbered ? '' : String(mb.position));
     const main = textEl(doc, 'span', 'run-member-main', '');
-    main.append(title, line);
+    main.append(title);
+    // Slice 11 of the small runs (D8): `suffix(mb)` may add one element right after the title (a fix run's cause).
+    const extra = typeof suffix === 'function' ? suffix(mb) : null;
+    if (extra) main.append(extra);
+    main.append(line);
     const check = checks && !mb.isPlanning ? checks[mb.pipelineId || mb.ticketId] : null;
     if (check) { const f = buildCheckFold(doc, check, 'Requirements'); main.append(f.line, f.rows); }
     const go = doc.createElement('span');
@@ -335,16 +360,18 @@ export function renderMemberRows(doc, row, { checks, oneLine = false, shortState
   return ol;
 }
 
-/** D17: the group page's one ship line (a feature, or a chain in the one ship flow). `stackedOnly`: a small-runs
- *  feature ships a PR per run (One answers 409 STACKED_ONLY), so the line never offers One. */
-export function groupShipLine(row, { stackedOnly = false } = {}) {
+/** D17: the group page's one ship line (a feature, or a chain in the one ship flow). One is offered unless
+ *  `stackedOnly`: a small-runs feature with the Shaper small runs flag off ships a PR per run (One answers 409
+ *  STACKED_ONLY), so the line never offers One. */
+export function groupShipLine(row, { stackedOnly = false, hasChat } = {}) {
   if (!row || !['feature', 'chain', 'user'].includes(row.groupKind) || !row.model) return '';
   const { done, total } = row.model.count;
   const native = (row.members || []).filter((mb) => !mb.adhoc);
   const order = native.map((mb) => mb.position).join(' → ');
   const indep = (row.members || []).filter((mb) => mb.adhoc).map((mb) => mb.position);
   if (done < total) {
-    return row.groupKind === 'feature' ? `Ship card comes when all ${total} runs are done, here and in the chat.`
+    // Slice 7 (D10): a feature with no chat (hasChat false) gets its Ship card only on its page.
+    return row.groupKind === 'feature' ? `Ship card comes when all ${total} runs are done, ${hasChat === false ? 'on this page.' : 'here and in the chat.'}`
       : `${CREATE_PR_LABEL} comes when all ${total} runs are done.`;
   }
   // A run that already has its own PR disables One in the dialog (groupShipChoice), so the line stops offering it.

@@ -9,9 +9,12 @@ import { concernFeedbackSection } from '../review/plan-concern.mjs';
 import { BLOCKING, normalizeSeverity } from '../graph/verdict.mjs';
 import { requirementChangedFeedback, oneLineText } from './req-change.mjs';
 import { noteTitle, noteClause } from './outline-note.mjs';
+import { verifyGateAnswer } from './verifier.mjs';
 
 export const STOP_REASONS = Object.freeze(['check', 'objection', 'requirement']);
-// Small runs C5: the Verifier's bound stop is a `check` stop of the same shape.
+/** The outline stop's findings line: the shared description tells the outline stop by it (slice 8, Decision 2). */
+export const OUTLINE_FINDINGS_LINE = 'The outline no longer fits';
+// Small runs C5: the Verifier's gate stop is a `check` stop of the same shape (slice 8: `form: 'gaps'`).
 export { verifyStop } from './verifier.mjs';
 
 const plural = (n, one) => `${n} ${n === 1 ? one : `${one}s`}`;
@@ -57,7 +60,7 @@ export function gateStop({ run, issues = [], roleReviews = null, fixCycles = 0, 
   const n = open.length;
   const first = firstObjection(roleReviews, nodeId, open, roles[0]);
   return {
-    reason: 'objection', run, node: nodeId || null, pick: 'another',
+    reason: 'objection', run, node: nodeId || null, pick: 'another', who, open: n,
     head: `Run ${run} · ${who} ${one ? 'objects' : 'object'}`,
     text: `${first.role}: ${first.title}${n > 1 ? ` and ${n - 1} more` : ''}. Still open after ${plural(Number(fixCycles) || 0, 'fix cycle')}.`,
     findingsLine: `${plural(n, 'finding')} open`,
@@ -95,8 +98,11 @@ function requirementStop({ run, concern = null, outlineChange = null, node = nul
     ? `A reviewer wants ${ids.length ? ids.join(', ') : 'an agreed requirement'} changed: ${concern.title}.`
     : `The Planner says this run cannot be built as outlined${title ? `: ${noteClause(title)}` : '.'}`;
   const change = changeOf(concern);
-  return { reason: 'requirement', run, node, pick: 'keep', head, text, findingsLine: concern ? concern.title : 'The outline no longer fits',
-    ...(change ? { change, landsAs: concern.proposals.find((p) => p.landsAs)?.landsAs || 'none' } : {}), options: keepChange(change) };
+  // Slice 8 (Decision 4): the run that takes the change (`landsRun`, from the engine's planner) rides beside `landsAs`.
+  const lands = change ? concern.proposals.find((p) => p.landsAs) : null;
+  return { reason: 'requirement', run, node, pick: 'keep', head, text, findingsLine: concern ? concern.title : OUTLINE_FINDINGS_LINE,
+    ...(change ? { change, landsAs: lands?.landsAs || 'none', ...(Number.isInteger(lands?.landsRun) ? { landsRun: lands.landsRun } : {}) } : {}),
+    options: keepChange(change) };
 }
 
 /** What the Planner is asked to fix after a failing (or missing) shape check. */
@@ -163,8 +169,11 @@ export function stopOptionOf(stop, payload) {
   return (d ? optionsOf(stop).find((o) => o.payload.decision === d) : null) || null;
 }
 
-/** Membership only: the payload is exactly one of the stop's options (what the card sends). */
-export const stopAnswerOk = (stop, payload) => optionsOf(stop).some((o) => same(o.payload, payload));
+/** Membership: the payload is exactly one of the stop's options (what the card sends). Slice 8 (D4): a Verifier gap
+ *  stop (`form: 'gaps'`) takes only a complete answer, as verifyGateAnswer decides. */
+export const stopAnswerOk = (stop, payload) => (stop && stop.form === 'gaps'
+  ? verifyGateAnswer(stop, payload).ok
+  : optionsOf(stop).some((o) => same(o.payload, payload)));
 
 /** The one answered line: `Run 8: another cycle · decided by you`. */
 export function stopDoneText(stop, payload) {
@@ -186,6 +195,8 @@ export const settledLine = (kind, n = 0) => (SETTLED[kind] ? SETTLED[kind](n) : 
 
 /** A second answer while one is held. */
 export const heldRefusal = (after) => `this stop is already answered: it goes on after run ${after}`;
+/** Slice 3 (D11): a second answer while the first is being taken in. */
+export const sendingRefusal = () => 'this stop is already answered: its answer is being sent';
 /** An answer to a stop this run has already taken. */
 export const answeredRefusal = () => 'this stop is already answered';
 

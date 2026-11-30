@@ -205,6 +205,18 @@ test('a stop answer takes in the latest finished work first; Change takes in not
   assert.ok(auditOf(s.pid()).includes('Run 2: change · decided by you'));
 });
 
+test('flag on: the answer took in the finished same-base work, so dev\'s after-answer take-in (latest run, any base) is skipped', async () => {
+  const calls = [];
+  const applies = await withFlag(true, async () => {
+    const x = sliceRun(marked, { setup: (o) => { passing(o); o._takeInLatestFinished = async (a) => { calls.push(a); }; } });
+    const res = await x.done;
+    assert.equal(res.status, 'done', res.error);
+    return x.orch._takesInBeforeAnswerNow();
+  });
+  assert.equal(applies, true, 'the fixture is a run that takes in before its answer');
+  assert.deepEqual(calls, []);
+});
+
 test('answer + pause + resume writes one answered line and replays the answer', async () => {
   const h = sliceRun(marked, { setup: passing, on: { gate: (q, orch) => { orch.answer(q.id, { decision: 'continue' }); orch.pause(); } } });
   const res = await h.done;
@@ -316,6 +328,14 @@ test('C4: a Change answer with a proposal re-plans with "R-x now reads:", the sl
   const res = await s.done;
   assert.notEqual(res.status, 'stopped');
   assert.deepEqual(stops[0].change, [{ id: 'R-arch-1', from: 'Charts live in the store', to: 'Charts live in the DB' }]);
+  // Slice 8 (D4): the stop says where the change lands: run 2 asks and owns R-arch-1, so run 2 takes it.
+  assert.deepEqual([stops[0].landsAs, stops[0].landsRun], ['waiting', 2]);
+  // Today's answers: Change it posts the same payload, Keep it (Away's pick) still approves.
+  assert.deepEqual(stops[0].options.map((o) => [o.value, o.label, o.payload]), [
+    ['keep', 'Keep it', { decision: 'approve' }],
+    ['change', 'Change it', { decision: 'revise', feedback: '## Requirement changed\n\nR-arch-1 now reads: Charts live in the DB\n', source: 'requirement' }],
+  ]);
+  assert.equal(stops[0].pick, 'keep');
   assert.equal(s.orch.runShape.slice.outline.agreed.find((a) => a.id === 'R-arch-1').text, 'Charts live in the DB');
   const dir = s.orch.pipeline.dir;
   const fb = readdirSync(dir).filter((n) => /^plan-feedback-\d+\.md$/.test(n)).map((n) => readFileSync(join(dir, n), 'utf8'));

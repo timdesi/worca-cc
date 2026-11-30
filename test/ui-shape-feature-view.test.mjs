@@ -6,7 +6,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { featureHeadline, renderFeature, renderFeatureRequirements, paintFeatureDecisions } from '../ui/public/shape/feature-view.mjs';
+import * as FeatureView from '../ui/public/shape/feature-view.mjs';
 import { setShipDialogOpener, renderShipCard } from '../ui/public/shape/ship-card.mjs';
+import { checkMark } from '../ui/public/shape/check-row.mjs';
 import { shipLedger, careOutcome } from '../src/shared/shape/ship-ledger.mjs';
 import { requirementStatus } from '../src/shared/shape/req-status.mjs';
 import { featureFocusOf, focusFeatureControl } from '../ui/public/shape/feature-actions.mjs';
@@ -253,6 +255,17 @@ test('D1: a marked feature\'s shipBlock renders the small-runs card and Met post
   assert.ok(q(waiting, '[data-ship-card="waiting"]'), 'a marked feature still waits for its runs');
 });
 
+test('a marked feature shipped as one PR: the page\'s Ship card shows 1 PR open, one PR row and one PR holding every run', () => {
+  const order = [1, 2, 3].map((i) => ({ index: i, pipelineId: `p${i}`, title: `Slice ${i} title`, pr: { number: 40, url: 'https://x/pull/40' }, onto: null }));
+  const smallRuns = { ...SR_WAIT(), confirmed: [], waiting: [], blocked: false, reason: null, order };
+  const shipped = (mode) => mount(feature({ status: 'done', done: 3, ship: { ready: false, mode, smallRuns } })).el;
+  const el = shipped('one');
+  assert.equal(el.querySelector('.ask-shipcard-done').textContent, '1 PR open');
+  assert.equal(el.querySelector('.ask-shipcard-stats').textContent, 'one PR holding every run');
+  assert.equal(el.querySelectorAll('.ask-shipcard-prs .plan-check-row').length, 1);
+  assert.equal(shipped('stacked').querySelectorAll('.ask-shipcard-prs .plan-check-row').length, 3, 'stacked counts as today');
+});
+
 test('D1: on the feature page, Not met with a typed reason and Enter posts the mark and the reason', async () => {
   const sr = SR_WAIT();
   const { el } = mount(feature({ status: 'done', done: 3, ship: { ready: true, mode: null, smallRuns: sr } }));
@@ -270,7 +283,8 @@ test('D1: on the feature page, Not met with a typed reason and Enter posts the m
   assert.deepEqual(sent, [['/api/shape/features/f1/confirm', { id: 'R-comp-4', mark: 'not-met', reason: 'Legal has not signed' }]]);
 });
 
-test('D1 (R-fit-4): a page repaint while a mark is in flight gives the focus back to the mark (featureFocusOf, blur on disable)', async () => {
+test('D1 (R-fit-4): a page repaint while a mark is in flight keeps the focus in the row, on its Change (featureFocusOf, blur on disable)', async () => {
+  doc.documentElement.dataset.flags = 'shaperSmallRuns';
   const win = doc.defaultView;
   const proto = win.HTMLButtonElement.prototype;
   const desc = Object.getOwnPropertyDescriptor(proto, 'disabled');
@@ -292,8 +306,9 @@ test('D1 (R-fit-4): a page repaint while a mark is in flight gives the focus bac
     const act = featureFocusOf(doc, host);
     host.replaceChildren(renderFeature(doc, f(after), deps()));
     focusFeatureControl(host, act);
-    const fresh = q(host, '[data-act="ship-mark-R-comp-4-met"]');
-    assert.notEqual(fresh, met);
+    const fresh = q(host, '[data-act="ship-mark-R-comp-4-change"]');
+    assert.ok(fresh, 'the repainted row is marked: it reads Met by you with Change');
+    assert.ok(fresh.closest('.ask-shipcard-mark').textContent.includes('Met by you'));
     assert.equal(doc.activeElement, fresh);
     release({ ok: true, json: async () => ({ smallRuns: after }) });
     await flush(); await flush();
@@ -301,7 +316,25 @@ test('D1 (R-fit-4): a page repaint while a mark is in flight gives the focus bac
   } finally {
     globalThis.fetch = real;
     Object.defineProperty(proto, 'disabled', desc);
+    delete doc.documentElement.dataset.flags;
   }
+});
+
+// Run 12: both places renderFeature mounts the Ship card pass the lead's wording to it.
+test('the feature page\'s Ship card takes the lead\'s wording: plain drops the id column, technical keeps it (Ship first or last)', () => {
+  doc.documentElement.dataset.flags = 'shaperSmallRuns';
+  try {
+    for (const shipFirst of [false, true]) {
+      for (const plain of [true, false]) {
+        const f = feature({ id: `f_plain_${shipFirst}_${plain}`, status: 'done', done: 3, ship: { ready: true, mode: null, smallRuns: SR_WAIT() } });
+        const { el } = mount(f, { ...deps(), shipFirst, plain });
+        const list = el.querySelector('[data-ship-card] .ask-shipcard-confirmed');
+        assert.ok(list, `shipFirst ${shipFirst}: the To mark list`);
+        assert.equal(list.classList.contains('is-plain'), plain, `shipFirst ${shipFirst}, plain ${plain}`);
+        assert.equal(!!list.querySelector('.plan-check-id'), !plain, `shipFirst ${shipFirst}, plain ${plain}: the id column`);
+      }
+    }
+  } finally { delete doc.documentElement.dataset.flags; }
 });
 
 // ---- Shaper small runs D3: the feature page's Requirements (one fold per role) and Decisions ----
@@ -328,7 +361,7 @@ test('Requirements lists 5 rows; each note equals shown.text of requirementStatu
   const f = d3Feature();
   const el = reqs(f);
   assert.ok(el.matches('div.plan-body.srows.shape-feature-reqs'));
-  assert.equal(el.querySelector('p.cap.shape-feature-reqs-cap').textContent, '5 requirements · 4 owned by a run · 1 confirmed by a person');
+  assert.equal(el.querySelector('p.cap.shape-feature-reqs-cap').textContent, '5 requirements · 4 owned by a run · 1 you confirm');
   const rows = rowsOf(el);
   assert.equal(rows.length, 5);
   const sr = f.ship.smallRuns;
@@ -341,7 +374,7 @@ test('Requirements lists 5 rows; each note equals shown.text of requirementStatu
     if (r.dataset.owner === 'confirmed by a person') assert.equal(r.dataset.role, 'Compliance');
   }
   assert.deepEqual(rows.map((r) => r.querySelector('.plan-check-detail').textContent), ['run 2 · met', 'run 3 · being built', 'run 4 · to do',
-    'run 2 · changed · run 5 builds it', 'confirmed by a person · Compliance']);
+    'run 2 · changed · run 5 builds it', 'waiting for you to confirm · Compliance']);
 });
 
 test('owner direction: Requirements are grouped per role with the role fold, count and states; an all-met role is closed, a role with anything open is open', () => {
@@ -404,15 +437,15 @@ test('an owned row\'s run N is a link to runHref(N), and plain text when runHref
   assert.equal(rows[4].querySelector('a'), null, 'a confirmed row has no run link');
 });
 
-test('before and after Ship the confirmed row reads `confirmed by a person · Compliance`, then confirmed by Compliance or Marked Not met by you · reason', () => {
+test('before and after Ship the confirmed row reads `waiting for you to confirm · Compliance`, then confirmed by you or Marked Not met by you · reason', () => {
   const note = (f) => reqs(f).querySelector('[data-key="R-comp-1"] .plan-check-detail').textContent;
-  assert.equal(note(d3Feature()), 'confirmed by a person · Compliance');
-  assert.equal(note(d3Feature({ acceptance: [{ id: 'R-comp-1', mark: 'met', at: '2026-11-22T16:55:00.000Z' }] })), 'confirmed by Compliance');
+  assert.equal(note(d3Feature()), 'waiting for you to confirm · Compliance');
+  assert.equal(note(d3Feature({ acceptance: [{ id: 'R-comp-1', mark: 'met', at: '2026-11-22T16:55:00.000Z' }] })), 'confirmed by you · Compliance');
   assert.equal(note(d3Feature({ acceptance: [{ id: 'R-comp-1', mark: 'not-met', reason: 'no signed\ncopy' }] })), 'Marked Not met by you · no signed copy');
   const at = '2026-11-22T16:55:00.000Z';
   const row = reqs(d3Feature({ acceptance: [{ id: 'R-comp-1', mark: 'met', at }] })).querySelector('[data-key="R-comp-1"]');
   const d = new Date(at);
-  assert.equal(row.title, `R-comp-1 · A signed copy is kept · confirmed by Compliance · ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
+  assert.equal(row.title, `R-comp-1 · A signed copy is kept · confirmed by you · Compliance · ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
 });
 
 test('a row with a note gives its mark a state-only accessible name', () => {
@@ -435,6 +468,23 @@ test('Requirements and Decisions paint nothing without ship.smallRuns', () => {
   const host = doc.createElement('div');
   paintFeatureDecisions(doc, host, feature());
   assert.equal(host.childNodes.length, 0);
+});
+
+test('Effort, flag on: the Decisions care row reads "Effort: …" and the Ship card\'s row beside it reads "Effort"', () => {
+  const base = d3Feature();
+  const care = careOutcome({ position: 'balanced', chosenBy: 'worca', worcaPick: 'balanced' }, null, base.ship.smallRuns.met, { effort: true });
+  const f = { ...base, ship: { ...base.ship, smallRuns: { ...base.ship.smallRuns, care } } };
+  try {
+    doc.documentElement.dataset.flags = 'shaperSmallRuns';
+    const host = doc.createElement('div');
+    doc.body.replaceChildren(host);
+    paintFeatureDecisions(doc, host, f);
+    const label = host.querySelector('[data-fact="care"] .plan-check-label').textContent;
+    assert.match(label, /^Effort: Balanced/);
+    const ship = renderShipCard(doc, { phase: 'ready', featureId: 'f_d3', title: 'x', runs: 4, smallRuns: f.ship.smallRuns }, {});
+    assert.equal(ship.querySelector('[data-fact="care"] dt').textContent, 'Effort');
+    assert.equal(label, `Effort: ${ship.querySelector('[data-fact="care"] dd').textContent}`);
+  } finally { delete doc.documentElement.dataset.flags; }
 });
 
 test('Decisions, with and without a key care log line: one [data-fact=care] row first, text === care.line === \'Care: \' + Ship card care dd, with and without figures; every other f.log line follows in order, each named decided', () => {
@@ -509,4 +559,362 @@ test('source scan: the status words appear in string literals only in req-status
   assert.deepEqual(hits, ['src/shared/shape/req-status.mjs']);
   const importers = files.filter((p) => p.startsWith('ui/') && /\bfrom\s+['"][^'"]*req-status\.mjs['"]/.test(readFileSync(new URL(p, root), 'utf8')));
   assert.deepEqual(importers, [], 'no ui module imports req-status.mjs (R-arch-8)');
+});
+
+// ── Feature page slice 6 (R-ux-3): the Ship card first on the Requirements tab, and the open mark ────────────────
+const HELD_VIEW = (ship) => feature({ done: 2, replanOf: 'f0', log: [{ key: 'l1', run: null, text: 'Split into 3 runs', detail: [] }],
+  slices: [slice(1, 'done', { pipelineId: 'p1' }), slice(2, 'done', { pipelineId: 'p2' }), slice(3, 'held')],
+  held: { index: 3, ticketId: 't3', reason: 'runs 1 and 2 clash in src/a.mjs' }, ship });
+const kids = (el) => [...el.children].map((c) => (c.matches('[data-ship-card]') ? 'ship' : c.className.split(' ').find((x) => x.startsWith('shape-feature-'))));
+
+test('shipFirst: the Ship card first, then the re-planned note, then the actions; no step log and no merge-order line', () => {
+  for (const [ship, phase] of [[{ ready: true, mode: null, smallRuns: SR_WAIT() }, 'ready'], [{ ready: false, mode: null, smallRuns: SR_WAIT() }, 'waiting']]) {
+    const { el } = mount(HELD_VIEW(ship), deps({ shipFirst: true }));
+    assert.ok(el.firstElementChild.matches(`[data-ship-card="${phase}"]`), `${phase}: ${el.firstElementChild.className}`);
+    assert.deepEqual(kids(el), ['ship', 'shape-feature-replanned', 'shape-feature-actions'], phase);
+    assert.equal(el.querySelector('ol.shape-feature-log'), null);
+    assert.equal(el.querySelector('.shape-feature-order'), null);
+    assert.equal(el.querySelector('.shape-feature-actions .shape-feature-held-why').textContent, 'Run 3 is held: runs 1 and 2 clash in src/a.mjs');
+  }
+});
+
+test('without shipFirst the view keeps today\'s order: note, step log, merge-order line, Ship card, actions', () => {
+  const { el } = mount(HELD_VIEW({ ready: true, mode: null, smallRuns: SR_WAIT() }));
+  assert.deepEqual(kids(el), ['shape-feature-replanned', 'shape-feature-log', 'shape-feature-order', 'ship', 'shape-feature-actions']);
+});
+
+const OPEN_MARK = (state, ship = {}) => feature({ status: 'done', done: 3,
+  ship: { ready: true, mode: null, smallRuns: { ...SR_WAIT(), confirmed: [{ ...SR_WAIT().confirmed[0], state: 'confirmed', mark: 'met' },
+    { ...SR_WAIT().confirmed[0], id: 'R-comp-5', state, mark: null }] }, ...ship } });
+
+test('markOpen: true while a confirmed requirement is waiting or needs a reason and the feature is ready to ship', () => {
+  assert.equal(FeatureView.markOpen(OPEN_MARK('waiting')), true);
+  assert.equal(FeatureView.markOpen(OPEN_MARK('needs-reason')), true);
+});
+
+test('markOpen: false with every mark made, not ready, shipped, no small-runs ledger, or no feature', () => {
+  assert.equal(FeatureView.markOpen(OPEN_MARK('confirmed')), false, 'all confirmed');
+  assert.equal(FeatureView.markOpen(OPEN_MARK('waiting', { ready: false })), false, 'not ready to ship');
+  assert.equal(FeatureView.markOpen(OPEN_MARK('waiting', { mode: 'stacked' })), false, 'already shipped');
+  assert.equal(FeatureView.markOpen(OPEN_MARK('waiting', { smallRuns: undefined })), false, 'no small-runs ledger');
+  assert.equal(FeatureView.markOpen(null), false);
+});
+
+// ── Slice 7 (R-ux-2, R-arch-4) ─────────────────────────────────────────────────────────────────────────────────
+test('s7: the waiting row reads waiting for you to confirm · Design, and the caption counts what you confirm', () => {
+  const kinds = [{ id: 'R-ux-2', kind: 'confirmed', role: 'design' }];
+  const sr = shipLedger({ agreed: [{ id: 'R-ux-2', text: 'The words say who confirms' }], kinds, acceptance: [], runs: D3_RUNS('done') });
+  const base = d3Feature();
+  const el = reqs(feature({ id: 'f_s7', requirementKinds: kinds, ship: { ready: true, mode: null, smallRuns: { ...sr, care: base.ship.smallRuns.care, base: 'main', order: [] } } }));
+  assert.equal(el.querySelector('[data-key="R-ux-2"] .plan-check-detail').textContent, 'waiting for you to confirm · Design');
+  assert.equal(el.querySelector('p.cap.shape-feature-reqs-cap').textContent, '1 requirement · 0 owned by a run · 1 you confirm');
+  assert.doesNotMatch(el.textContent, /confirmed by a person/);
+});
+
+test('s7 R-arch-4: the feature view\'s waiting Ship card of a feature with no chat says "on this page."', () => {
+  const line = (hasChat) => mount(feature({ ...(hasChat === undefined ? {} : { hasChat }), ship: { ready: false, mode: null } }))
+    .el.querySelector('[data-ship-card="waiting"]')?.textContent;
+  assert.equal(line(false), 'Ship card comes when all 3 runs are done, on this page.');
+  assert.equal(line(true), 'Ship card comes when all 3 runs are done, here and in the chat.');
+  assert.equal(line(undefined), 'Ship card comes when all 3 runs are done, here and in the chat.');
+});
+
+// Slice 9 (R-po-4, D14), slice 15: the feature page posts a note's answer with the check the person read.
+test('s9: Accept on the feature page posts the note, the check and the answer to /note-answer and opens Create', async () => {
+  const checkAt = '2026-11-27T10:00:00.000Z';
+  const smallRuns = { ...SR_WAIT(), confirmed: [], waiting: [], blocked: true, reason: "Acknowledge the Verifier's note to ship",
+    findings: { items: [{ id: 'note-1', text: 'the import test takes 40 s', ack: null }], checkAt, open: 1 } };
+  const answered = { ...smallRuns, blocked: false, reason: null,
+    findings: { items: [{ ...smallRuns.findings.items[0], ack: { by: 'ann', at: '2026-11-27T14:02:00.000Z' } }], checkAt, open: 0 } };
+  doc.documentElement.dataset.flags = 'shaperSmallRuns';
+  const { el } = mount(feature({ status: 'done', done: 3, ship: { ready: true, mode: null, smallRuns } }));
+  const button = q(el, '[data-act="ship-answer-note-1-accept"]');
+  assert.ok(button, 'the Accept button on the feature page');
+  const sent = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => { sent.push([url, init.method, JSON.parse(init.body)]); return { ok: true, json: async () => ({ smallRuns: answered }) }; };
+  try {
+    button.click();
+    await flush(); await flush();
+  } finally { globalThis.fetch = real; delete doc.documentElement.dataset.flags; }
+  assert.deepEqual(sent, [['/api/shape/features/f1/note-answer', 'POST', { checkAt, note: 'note-1', answer: 'accept' }]]);
+  const create = q(el, '.stopa-main[data-act="ship-create"]');
+  assert.ok(create, 'Create PR in the stop anatomy');
+  assert.deepEqual([create.hasAttribute('disabled'), create.getAttribute('aria-disabled')], [false, null]);
+});
+
+test('s15: Fix now and Later on the feature page post their own answer to /note-answer', async () => {
+  const checkAt = '2026-11-27T10:00:00.000Z';
+  for (const answer of ['fix', 'later']) {
+    const smallRuns = { ...SR_WAIT(), confirmed: [], waiting: [], blocked: true, reason: "Acknowledge the Verifier's note to ship",
+      findings: { items: [{ id: 'note-1', text: 'the import test takes 40 s', ack: null, answer: null }], checkAt, open: 1 } };
+    const sent = [];
+    const real = globalThis.fetch;
+    doc.documentElement.dataset.flags = 'shaperSmallRuns';
+    try {
+      const { el } = mount(feature({ id: `f_${answer}`, status: 'done', done: 3, ship: { ready: true, mode: null, smallRuns } }));
+      const button = q(el, `[data-act="ship-answer-note-1-${answer}"]`);
+      assert.ok(button, `the ${answer} button on the feature page`);
+      globalThis.fetch = async (url, init) => { sent.push([url, init.method, JSON.parse(init.body)]); return { ok: true, json: async () => ({ smallRuns }) }; };
+      button.click();
+      await flush(); await flush();
+    } finally { globalThis.fetch = real; delete doc.documentElement.dataset.flags; }
+    assert.deepEqual(sent, [[`/api/shape/features/f_${answer}/note-answer`, 'POST', { checkAt, note: 'note-1', answer }]]);
+  }
+});
+
+// Slice 16 (D12, D15): the feature page's Ship card adds the fix runs, and Create PR stays off while they are built.
+test('s16: "Add 1 fix run, then check again" on the feature page posts the pending note to /note-fix-runs and repaints from the reply', async () => {
+  const checkAt = '2026-11-27T10:00:00.000Z';
+  const items = [{ id: 'note-1', text: 'the import test takes 40 s', ack: null, answer: 'fix' }, { id: 'note-2', text: 'the export has no retry', ack: null, answer: 'later' }];
+  const smallRuns = { ...SR_WAIT(), confirmed: [], waiting: [], blocked: true, reason: "Acknowledge the Verifier's note to ship", findings: { items, checkAt, open: 1 } };
+  const added = { ...smallRuns, blocked: false, reason: null, findings: { items: [{ ...items[0], run: 4 }, items[1]], checkAt, open: 0 } };
+  const sent = [];
+  const real = globalThis.fetch;
+  doc.documentElement.dataset.flags = 'shaperSmallRuns';
+  try {
+    const { el } = mount(feature({ id: 'f_add', status: 'done', done: 3, ship: { ready: true, mode: null, smallRuns } }));
+    const button = q(el, '.stopa-main[data-act="ship-fix-runs"]');
+    assert.ok(button, 'the fix-run main on the feature page');
+    assert.equal(button.textContent, 'Add 1 fix run, then check again');
+    globalThis.fetch = async (url, init) => { sent.push([url, init.method, JSON.parse(init.body)]);
+      return { ok: true, status: 200, json: async () => ({ smallRuns: added, added: [{ note: 'note-1', index: 4 }] }) }; };
+    button.click();
+    await flush(); await flush(); await flush();
+    assert.deepEqual(sent, [['/api/shape/features/f_add/note-fix-runs', 'POST', { checkAt, notes: ['note-1'] }]]);
+    assert.equal(q(el, '.ask-shipcard-notes .ask-shipcard-by').textContent, 'Fix run 4 added');
+    const main = q(el, '.stopa-actions .stopa-main');
+    assert.deepEqual([main.getAttribute('aria-disabled'), main.getAttribute('title'), main.getAttribute('aria-description')],
+      ['true', 'The fix runs are being built', 'The fix runs are being built']);
+  } finally { globalThis.fetch = real; delete doc.documentElement.dataset.flags; }
+});
+
+// ── Run 13 (R-ux-3, brief F5 and F6): the Requirements tab on the Ship card's grid, with the role icons. Flag on, a row
+// ends with the run link then the state word as two parts (no dot), and a waiting row names no role: the icon does. ────
+const flagged = (fn) => {
+  doc.documentElement.dataset.flags = 'shaperSmallRuns';
+  try { return fn(); } finally { delete doc.documentElement.dataset.flags; }
+};
+const gridReqs = (f = d3Feature(), opts = {}) => flagged(() => {
+  const el = renderFeatureRequirements(doc, f, { runHref, ...opts });
+  doc.body.replaceChildren(el);
+  return el;
+});
+const headOf = (el, role) => el.querySelector(`.shape-role-fold-head[data-role="${role}"]`);
+const noteOf = (el, id) => el.querySelector(`[data-key="${id}"] .plan-check-detail`);
+const R_ID = /R-[a-z]+-\d+/;
+/** Compliance with 3 requirements run 1 met and one waiting for you; Design with 3, all met (the F-requirements-tab still). */
+const tabFeature = () => {
+  const agreed = [{ id: 'R-ux-1', text: 'The editor shows a preview' }, { id: 'R-ux-2', text: 'Emails read well on phones' }, { id: 'R-ux-3', text: 'The preview shows both themes' },
+    { id: 'R-comp-1', text: 'Consent is recorded' }, { id: 'R-comp-2', text: 'Send records are deleted' }, { id: 'R-comp-3', text: 'Every email has an unsubscribe' },
+    { id: 'R-comp-4', text: 'A signed agreement is on file' }];
+  const kinds = agreed.map((r) => (r.id === 'R-comp-4' ? { id: r.id, kind: 'confirmed', role: 'compliance' } : { id: r.id, kind: 'owned', run: 1 }));
+  const sr = shipLedger({ agreed, kinds, acceptance: [], runs: [{ index: 1, state: 'done' }] });
+  return feature({ id: 'f_tab', requirementKinds: kinds, ship: { ready: true, mode: null, smallRuns: { ...sr, care: d3Feature().ship.smallRuns.care, base: 'main', order: [] } } });
+};
+
+test('s13: an all-met Design fold starts shut and reads 3 · 3 met · 0 open with the tick', () => {
+  const el = gridReqs(tabFeature());
+  const head = headOf(el, 'design');
+  assert.equal(head.getAttribute('aria-expanded'), 'false', 'all met: shut');
+  assert.equal(head.parentElement.querySelector('.plan-checks').hidden, true);
+  assert.equal(head.querySelector('.plan-fold-text').textContent, '3 · 3 met · 0 open');
+  const mark = head.querySelector(':scope > .plan-check-mark');
+  assert.ok(mark.classList.contains('ok'), mark.className);
+  assert.equal(mark.innerHTML, checkMark(doc, 'check').innerHTML, 'the tick');
+});
+
+test('s13: a fold with one open row starts open and reads 4 · 3 met · 1 open; its rows are mark · empty icon · id · text · note at the end', () => {
+  const el = gridReqs(tabFeature());
+  assert.ok(el.classList.contains('is-grid'), el.className);
+  assert.equal(el.classList.contains('is-plain'), false, 'technical');
+  const head = headOf(el, 'compliance');
+  assert.equal(head.getAttribute('aria-expanded'), 'true');
+  assert.equal(head.querySelector('.plan-fold-text').textContent, '4 · 3 met · 1 open');
+  assert.ok(head.querySelector(':scope > .plan-check-mark').classList.contains('is-wait'), 'the grey ring');
+  const rows = [...head.parentElement.querySelectorAll('.plan-checks > .plan-check-row')];
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    assert.deepEqual([...row.children].map((c) => c.classList[0]),
+      ['plan-check-mark', 'plan-check-icon', 'plan-check-id', 'plan-check-text', 'plan-check-detail'], row.dataset.key);
+    const ic = row.querySelector('.plan-check-icon');
+    assert.deepEqual([ic.getAttribute('aria-hidden'), ic.hasAttribute('role'), ic.childNodes.length], ['true', false, 0], 'an empty icon column');
+    assert.equal(row.querySelector('.plan-check-id').textContent, row.dataset.key);
+    assert.deepEqual([...row.querySelector('.plan-check-text').children].map((c) => c.className), ['plan-check-label']);
+  }
+});
+
+test('s13: a tab row ends with the run link then the state word, two parts with no dot', () => {
+  const el = gridReqs(d3Feature());
+  assert.deepEqual([...el.querySelectorAll('.plan-check-detail')].map((n) => n.textContent),
+    ['run 2 met', 'run 3 being built', 'run 4 to do', 'run 2 changed · run 5 builds it', 'waiting for you to confirm']);
+  const a = noteOf(el, 'R-po-1').querySelector('a.rd-fact-link');
+  assert.deepEqual([a.textContent, a.getAttribute('href')], ['run 2', '#running/r2'], 'the link is the run alone');
+  assert.equal(noteOf(el, 'R-po-1').firstElementChild, a, 'the link first');
+  assert.equal(noteOf(el, 'R-po-3').querySelector('a'), null, 'run 4 has no page yet');
+  for (const n of el.querySelectorAll('.plan-check-detail')) {
+    assert.equal(n.parentElement.className.split(' ')[0], 'plan-check-row', 'the note is the row\'s own cell');
+    assert.equal(n.parentElement.lastElementChild, n);
+  }
+});
+
+test('s13: a waiting row reads waiting for you to confirm, with no role: the fold\'s icon names it', () => {
+  const el = gridReqs(tabFeature());
+  assert.equal(noteOf(el, 'R-comp-4').textContent, 'waiting for you to confirm');
+  assert.equal(noteOf(el, 'R-comp-4').querySelector('a'), null, 'a confirmed row has no run link');
+});
+
+test('s13: every fold head\'s icon is named by its role; there is no letter box', () => {
+  const el = gridReqs(tabFeature());
+  assert.equal(el.querySelector('.shape-role-fold-ic'), null);
+  const heads = [...el.querySelectorAll('.shape-role-fold-head')];
+  assert.deepEqual(heads.map((x) => x.dataset.role), ['design', 'compliance']);
+  heads.forEach((head, i) => {
+    const name = ['Design', 'Compliance'][i];
+    const ic = head.querySelector(':scope > .plan-check-icon[role="img"]');
+    assert.ok(ic, `${name}: an icon`);
+    assert.deepEqual([ic.getAttribute('aria-label'), ic.getAttribute('title')], [name, name]);
+    assert.equal(head.querySelector('.shape-role-fold-name > :first-child').textContent, name);
+    assert.ok(ic.querySelector('svg'));
+  });
+});
+
+test('s13: a Release requirement\'s fold has an icon named Release', () => {
+  const agreed = [{ id: 'R-rel-1', text: 'It ships behind a flag' }];
+  const kinds = [{ id: 'R-rel-1', kind: 'owned', run: 1 }];
+  const sr = shipLedger({ agreed, kinds, acceptance: [], runs: [{ index: 1, state: 'done' }] });
+  const el = gridReqs(feature({ id: 'f_rel', requirementKinds: kinds, ship: { ready: true, mode: null, smallRuns: { ...sr, care: d3Feature().ship.smallRuns.care, base: 'main', order: [] } } }));
+  const ic = headOf(el, 'release').querySelector('.plan-check-icon[role="img"]');
+  assert.ok(ic);
+  assert.equal(ic.getAttribute('aria-label'), 'Release');
+});
+
+test('s13: a Not met or Dropped fold still shows 0 open and starts open', () => {
+  const agreed = [{ id: 'R-comp-1', text: 'A signed copy is kept' }, { id: 'R-comp-2', text: 'Kept in the EU' }];
+  const kinds = agreed.map((r) => ({ id: r.id, kind: 'confirmed', role: 'compliance' }));
+  const headWith = (mark) => {
+    const sr = shipLedger({ agreed, kinds, acceptance: [{ id: 'R-comp-1', mark: 'met' }, { id: 'R-comp-2', mark, reason: 'later' }], runs: [] });
+    const el = gridReqs(feature({ id: 'f_dec', requirementKinds: kinds, ship: { ready: true, mode: null, smallRuns: { ...sr, care: d3Feature().ship.smallRuns.care, base: 'main', order: [] } } }));
+    const head = headOf(el, 'compliance');
+    return [head.querySelector('.plan-fold-text').textContent, head.getAttribute('aria-expanded')];
+  };
+  assert.deepEqual(headWith('dropped'), ['2 · 1 met · 1 dropped · 0 open', 'true']);
+  assert.deepEqual(headWith('not-met'), ['2 · 1 met · 1 not met · 0 open', 'true']);
+});
+
+test('s13: plain wording drops the id column (no .plan-check-id, is-plain, no id in title); technical keeps one id per row', () => {
+  const at = '2026-11-22T16:55:00.000Z';
+  const d = new Date(at);
+  const clock = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const f = () => d3Feature({ acceptance: [{ id: 'R-comp-1', mark: 'met', at }] });
+  const plain = gridReqs(f(), { plain: true });
+  assert.ok(plain.classList.contains('is-grid') && plain.classList.contains('is-plain'), plain.className);
+  assert.equal(plain.querySelector('.plan-check-id'), null, 'no id column');
+  const rows = rowsOf(plain);
+  assert.equal(rows.length, 5);
+  for (const row of rows) {
+    assert.deepEqual([...row.children].map((c) => c.classList[0]), ['plan-check-mark', 'plan-check-icon', 'plan-check-text', 'plan-check-detail'], row.dataset.key);
+    assert.doesNotMatch(row.title, R_ID, 'no id in the tooltip');
+    assert.doesNotMatch(row.textContent, R_ID, 'nor anywhere a person or a screen reader reads');
+    assert.ok(row.title.startsWith(`${row.querySelector('.plan-check-label').textContent} · `), `the whole text in the tooltip: ${row.title}`);
+  }
+  assert.ok(plain.querySelector('[data-key="R-po-2"]').title.includes('being built'), 'and its state');
+  assert.ok(plain.querySelector('[data-key="R-comp-1"]').title.endsWith(` · ${clock}`), 'and the time of a mark');
+  assert.equal(noteOf(plain, 'R-po-1').textContent, 'run 2 met', 'the note is the same in both wordings');
+  const tech = gridReqs(f(), { plain: false });
+  assert.equal(tech.classList.contains('is-plain'), false);
+  for (const row of rowsOf(tech)) {
+    assert.equal(row.querySelectorAll('.plan-check-id').length, 1, row.dataset.key);
+    assert.equal(row.querySelector('.plan-check-id').textContent, row.dataset.key);
+  }
+  assert.equal(tech.querySelector('[data-key="R-po-2"]').title, 'R-po-2 · People export it · run 3 · being built', 'technical keeps today\'s tooltip');
+});
+
+test('s13 flag off: renderFeatureRequirements with plain true equals plain false and keeps the letter box (R-arch-7, R-qa-12)', () => {
+  const off = (plain) => renderFeatureRequirements(doc, d3Feature(), { runHref, plain });
+  const html = off(false).outerHTML;
+  assert.equal(off(true).outerHTML, html);
+  assert.equal(renderFeatureRequirements(doc, d3Feature(), { runHref }).outerHTML, html);
+  const el = off(true);
+  assert.ok(el.querySelector('.shape-role-fold-ic'), 'the letter box');
+  assert.equal(el.querySelector('.plan-check-icon'), null);
+  assert.equal(el.classList.contains('is-grid') || el.classList.contains('is-plain'), false);
+  assert.equal(el.querySelector('[data-key="R-comp-1"] .plan-check-detail').textContent, 'waiting for you to confirm · Compliance', 'today\'s words');
+  assert.equal(el.querySelector('[data-key="R-po-1"] .plan-check-detail').textContent, 'run 2 · met');
+});
+
+// ── Slice 17 (R-po-6): the Decisions tab keeps one line per answered note ─────────────────────────────────────────────
+test('s17: the Decisions tab lists one line per answered note; without the option (flag off) the rows are today\'s', async () => {
+  const { buildDecisionLog } = await import('../src/shared/shape/feature-log.mjs');
+  const BY = { by: 'ann', at: '2026-11-27T14:02:00.000Z' };
+  const verify = (noteAnswers) => ({ checks: [{ round: 1, state: 'clean', gapRuns: [],
+    result: { held: ['R-po-1'], gaps: [], findings: [{ id: 'note-1', text: 'slow' }, { id: 'note-2', text: 'no retry' }] },
+    acks: { 'note-1': BY }, ...(noteAnswers ? { noteAnswers } : {}) }] });
+  const rowsOf = (log) => {
+    const host = doc.createElement('div');
+    doc.body.replaceChildren(host);
+    paintFeatureDecisions(doc, host, d3Feature({ log }));
+    return [...host.querySelectorAll(':scope > ul.plan-checks > li')].slice(1).map((li) => li.querySelector('.plan-check-label').textContent);
+  };
+  const receipt = 'Verified: the 1 requirements owned by runs hold in the main flow';
+  assert.deepEqual(rowsOf(buildDecisionLog({ verify: verify({ 'note-2': { answer: 'later', ...BY } }), noteAnswers: true })),
+    [receipt, 'Note 1 → Accepted · decided by you', 'Note 2 → Follow-up · decided by you']);
+  // A flag-off feature holds acknowledgements only: its Decisions tab lists the receipt and nothing more.
+  assert.deepEqual(rowsOf(buildDecisionLog({ verify: verify(null), noteAnswers: false })), [receipt]);
+});
+
+// ── The Decisions tab keeps the story: the Story row after Care, each part with its author in words ──────────────────
+const MARKUP = '<img src=x onerror=alert(1)>';
+const STORY_LINE = 'Story: 3 parts, 1 changed by you, 1 open';
+const STORY_DETAIL = [`Who it is for: ${MARKUP} · by you`, 'What it does: A weekly digest. · by Refiner',
+  'When it happens: Every Monday. · by Refiner', 'How you know it is done: open · removed by you'];
+/** The d3 feature with the ship ledger's `story` (smallRunsShip's, flag on). */
+const storyFeature = (story = { line: STORY_LINE, detail: STORY_DETAIL }) => {
+  const f = d3Feature();
+  return { ...f, ship: { ...f.ship, smallRuns: { ...f.ship.smallRuns, ...(story ? { story } : {}) } } };
+};
+const decisions = (f) => {
+  const host = doc.createElement('div');
+  doc.body.replaceChildren(host);
+  flagged(() => paintFeatureDecisions(doc, host, f));
+  return { host, items: [...host.querySelectorAll(':scope > ul.plan-checks > li')] };
+};
+const labelOfRow = (li) => li.querySelector('.plan-check-label').textContent;
+
+test('R-po-6 / R-qa-1: Decisions: the Story row follows Care; Show lists each part with by Refiner or by you', () => {
+  const f = storyFeature();
+  const { host, items } = decisions(f);
+  assert.deepEqual(items.map(labelOfRow), [f.ship.smallRuns.care.line, STORY_LINE, 'Split into 4 runs', 'Plan approved']);
+  const rows = host.querySelectorAll('[data-fact="story"]');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0], items[1], 'second, right after Care');
+  assert.equal(items[1].querySelector('.plan-check-id').textContent, '', 'a feature line: no run tag');
+  assert.equal(items[1].querySelector('.plan-check-mark').getAttribute('aria-label'), 'decided');
+  const show = items[1].querySelector('.chat-rc-log-show');
+  assert.equal(show.textContent, 'Show');
+  assert.equal(show.getAttribute('aria-expanded'), 'false');
+  const body = items[1].querySelector('.chat-rc-log-detail');
+  assert.equal(body.hidden, true);
+  show.click();
+  assert.equal(body.hidden, false);
+  assert.equal(show.getAttribute('aria-expanded'), 'true');
+  assert.deepEqual([...body.querySelectorAll('li')].map((li) => li.textContent), STORY_DETAIL, 'the author in words');
+  // Read in order: Care, the Story line, then one detail row per part.
+  const text = host.textContent;
+  const at = [f.ship.smallRuns.care.line, STORY_LINE, ...STORY_DETAIL].map((s) => text.indexOf(s));
+  assert.ok(at.every((i) => i >= 0), JSON.stringify(at));
+  assert.deepEqual(at, [...at].sort((a, b) => a - b));
+});
+
+test('R-sec-3: Decisions: a proposal with img markup shows as text, and the tab holds 0 img elements', () => {
+  const { host, items } = decisions(storyFeature());
+  items[1].querySelector('.chat-rc-log-show')?.click();
+  assert.ok(host.textContent.includes(MARKUP), 'the characters themselves');
+  assert.equal(host.querySelectorAll('img').length, 0);
+});
+
+test('Decisions: no story: the tab is as today', () => {
+  const { host, items } = decisions(storyFeature(null));
+  assert.equal(host.querySelectorAll('[data-fact="story"]').length, 0);
+  assert.deepEqual(items.map(labelOfRow), [d3Feature().ship.smallRuns.care.line, 'Split into 4 runs', 'Plan approved']);
 });
