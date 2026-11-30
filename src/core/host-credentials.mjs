@@ -74,10 +74,10 @@ export async function gitEnvFor(role, remoteUrl, { base, githubEnvImpl = githubE
   switch (forgeOf(p)) {
     case 'github': {
       const r = await githubEnvImpl(role, { ...githubOpts, ...(base ? { base } : {}), repo: `${p.owner}/${p.repo}` });
-      return { ...r, env: stripTrackerTokens(stripBitbucketCredentials(stripAzureCredentials(r.env))) };
+      return { ...r, env: stripTrackerTokens(stripBitbucketServerCredentials(stripBitbucketCredentials(stripAzureCredentials(r.env)))) };
     }
-    case 'azure': return { env: stripTrackerTokens(stripBitbucketCredentials(azureEnv(role, env0))), error: null };
-    case 'bitbucket': return { env: stripTrackerTokens(bitbucketEnv(role, env0)), error: null };
+    case 'azure': return { env: stripTrackerTokens(stripBitbucketServerCredentials(stripBitbucketCredentials(azureEnv(role, env0)))), error: null };
+    case 'bitbucket': return { env: stripTrackerTokens(stripBitbucketServerCredentials(bitbucketEnv(role, env0))), error: null };
     case 'bitbucket-server': return { env: stripTrackerTokens(bitbucketServerEnv(role, p.host, env0)), error: null };
     default: return { env: stripHostCredentials(env0), error: null };
   }
@@ -91,5 +91,5 @@ export async function gitEnvFor(role, remoteUrl, { base, githubEnvImpl = githubE
  */
 export async function githubOnlyEnv(role, opts = {}) {
   const r = await githubEnv(role, opts);
-  return { ...r, env: stripTrackerTokens(stripBitbucketCredentials(stripAzureCredentials(r.env))) };
+  return { ...r, env: stripTrackerTokens(stripBitbucketServerCredentials(stripBitbucketCredentials(stripAzureCredentials(r.env)))) };
 }

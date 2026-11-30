@@ -49,13 +49,19 @@ export function readBitbucketServerCredentials(env = process.env) {
 
 const tokenOf = (c, role) => (role === 'write' ? c.write : c.read);
 
-/** `host` must be the allow-listed host being called: the URL-match key must scope to exactly it. */
+/** `host` must be the allow-listed host being called: the URL-match key must scope to exactly it.
+ *  `http.<url>.extraHeader` is ADDITIVE — a deployment that already renders an `Authorization` header for this host in
+ *  `~/.gitconfig` would send BOTH headers (a reverse proxy such as nginx answers 400 to a duplicate `Authorization`).
+ *  So the same key is first set to an EMPTY value (resets the list git merges from the config) and then to the Bearer
+ *  value, the same reset `withBitbucketToken` does for the Cloud credential helper. */
 export function withBitbucketServerToken(base, token, host) {
   const env = stripBitbucketServerCredentials(base);
   if (!token || !host) return env;
   const n = Number.parseInt(env.GIT_CONFIG_COUNT, 10);
   let i = Number.isInteger(n) && n > 0 ? n : 0;
-  env[`GIT_CONFIG_KEY_${i}`] = `http.https://${host}/.extraHeader`; env[`GIT_CONFIG_VALUE_${i}`] = `Authorization: Bearer ${token}`; i++;
+  const key = `http.https://${host}/.extraHeader`;
+  env[`GIT_CONFIG_KEY_${i}`] = key; env[`GIT_CONFIG_VALUE_${i}`] = ''; i++;
+  env[`GIT_CONFIG_KEY_${i}`] = key; env[`GIT_CONFIG_VALUE_${i}`] = `Authorization: Bearer ${token}`; i++;
   env.GIT_CONFIG_COUNT = String(i);
   return env;
 }

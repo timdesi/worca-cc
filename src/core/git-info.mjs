@@ -21,7 +21,7 @@ import * as bitbucketPr from './pr/bitbucket.mjs';
 import { readBitbucketCredentials } from './bitbucket-credentials.mjs';
 import { parseBitbucketPrUrl } from '../shared/bitbucket-remote.mjs';
 import * as bbServerPr from './pr/bitbucket-server.mjs';
-import { readBitbucketServerCredentials } from './bitbucket-server-credentials.mjs';
+import { readBitbucketServerCredentials, bitbucketServerHosts } from './bitbucket-server-credentials.mjs';
 import { gitAvailable, gitMissingResult } from './git-available.mjs';
 import { guardedGitEnv } from './git-guard.mjs';
 export { parseRemoteUrl, remoteRepoSlug, sameRepo } from './forge.mjs';
@@ -1045,7 +1045,10 @@ const REST = {
   azure: { pr: azurePr, parse: parseAzurePrUrl, configured: () => readAzureCredentials().mode !== 'none' },
   bitbucket: { pr: bitbucketPr, parse: parseBitbucketPrUrl, configured: () => readBitbucketCredentials().mode !== 'none' },
   // worca: a self-hosted Bitbucket Server (hosts from WORCA_BB_SERVER_HOSTS, see bitbucket-server-credentials.mjs).
-  'bitbucket-server': { pr: bbServerPr, parse: bbServerPr.parseBitbucketServerPrUrl, configured: () => readBitbucketServerCredentials().mode !== 'none' },
+  // configured() needs the host LIST too, not only a token: without an allow-listed server host there is no Server
+  // remote to automate, and prHostsAvailable()/restCredential() must not light up the Create-PR button for one.
+  'bitbucket-server': { pr: bbServerPr, parse: bbServerPr.parseBitbucketServerPrUrl,
+    configured: () => readBitbucketServerCredentials().mode !== 'none' && bitbucketServerHosts(process.env).size > 0 },
 };
 const restFor = (forge) => (typeof forge === 'string' && Object.hasOwn(REST, forge) ? REST[forge] : null);
 const restCredential = () => Object.values(REST).some((r) => r.configured());
@@ -1059,6 +1062,14 @@ const PROVIDERS = {
 };
 /** The PR provider for a base remote (a listRemotes entry). Azure DevOps, Bitbucket and a self-hosted Bitbucket Server divert; every other host keeps gh (D4). */
 export const prProviderFor = (remote) => PROVIDERS[restFor(forgeOf(remote)) ? forgeOf(remote) : 'github'];
+
+/** The REST PR host whose PRs cannot be opened between repositories (a fork), by forge: the refusal text when a
+ *  branch would be pushed to another repo than such a base remote. Shared by the server and the Ship-It dialog. */
+export const FORK_REFUSALS = Object.freeze({
+  azure: azurePr.forkRefusal,
+  bitbucket: bitbucketPr.forkRefusal,
+  'bitbucket-server': bbServerPr.forkRefusal,
+});
 
 /** Which PR hosts worca can talk to right now (no network). */
 export async function prHostsAvailable() {

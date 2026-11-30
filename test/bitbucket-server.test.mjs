@@ -59,9 +59,11 @@ test('bitbucket-server credentials: allowlist, token roles, git env injection, s
   assert.equal(cred.readBitbucketServerCredentials({}).mode, 'none');
 
   const env = cred.bitbucketServerEnv('write', 'bbs.example.com', { WORCA_BB_SERVER_TOKEN: 'tok', GH_TOKEN: 'g', WORCA_BB_TOKEN: 'b', WORCA_ADO_TOKEN: 'a' });
-  assert.equal(env.GIT_CONFIG_COUNT, '1');
+  assert.equal(env.GIT_CONFIG_COUNT, '2');
   assert.equal(env.GIT_CONFIG_KEY_0, 'http.https://bbs.example.com/.extraHeader');
-  assert.equal(env.GIT_CONFIG_VALUE_0, 'Authorization: Bearer tok');
+  assert.equal(env.GIT_CONFIG_VALUE_0, '', 'an empty value first resets a gitconfig-rendered Authorization header');
+  assert.equal(env.GIT_CONFIG_KEY_1, 'http.https://bbs.example.com/.extraHeader');
+  assert.equal(env.GIT_CONFIG_VALUE_1, 'Authorization: Bearer tok');
   assert.equal(env.GH_TOKEN, undefined); assert.equal(env.WORCA_BB_TOKEN, undefined); assert.equal(env.WORCA_ADO_TOKEN, undefined);
 
   assert.deepEqual(cred.stripBitbucketServerCredentials({ WORCA_BB_SERVER_TOKEN: 't', WORCA_BB_SERVER_READ_TOKEN: 'r', KEEP: '1' }), { KEEP: '1' });
@@ -79,8 +81,22 @@ test('gitEnvFor: a Bitbucket Server remote gets the Bearer extraHeader and no ot
       base: { WORCA_BB_SERVER_TOKEN: 'tok', GH_TOKEN: 'g', WORCA_BB_TOKEN: 'b', WORCA_ADO_TOKEN: 'a' },
     });
     assert.equal(r.error, null);
-    assert.equal(r.env.GIT_CONFIG_VALUE_0, 'Authorization: Bearer tok');
+    assert.equal(r.env.GIT_CONFIG_VALUE_0, '', 'the empty reset entry comes first');
+    assert.equal(r.env.GIT_CONFIG_VALUE_1, 'Authorization: Bearer tok');
     assert.equal(r.env.GH_TOKEN, undefined); assert.equal(r.env.WORCA_BB_TOKEN, undefined); assert.equal(r.env.WORCA_ADO_TOKEN, undefined);
+  });
+});
+
+test('gitEnvFor: the Server token never rides a git call to github.com, Azure DevOps or bitbucket.org', async () => {
+  await withEnv({ ...HOSTS }, async () => {
+    const base = { WORCA_BB_SERVER_TOKEN: 'tok', WORCA_GH_READ_TOKEN: 'g', WORCA_BB_TOKEN: 'b', WORCA_ADO_TOKEN: 'a',
+      WORCA_GH_APP_ID: '', WORCA_GH_INSTALLATION_ID: '', WORCA_GH_KEY_FILE: '' };
+    for (const url of ['https://github.com/acme/api.git', 'https://dev.azure.com/org/proj/_git/repo', 'https://bitbucket.org/acme/api.git']) {
+      const r = await gitEnvFor('read', url, { base });
+      assert.equal(r.error, null);
+      assert.equal(r.env.WORCA_BB_SERVER_TOKEN, undefined, `Server token stripped for ${url}`);
+      assert.equal(r.env.WORCA_BB_SERVER_READ_TOKEN, undefined, `Server read token stripped for ${url}`);
+    }
   });
 });
 
@@ -111,7 +127,7 @@ test('pr client: createPr creates, reuses, refuses forks, surfaces a 404; Bearer
   const post = f.calls.find((c) => c.method === 'POST');
   assert.equal(post.authorization, 'Bearer tok');
   assert.deepEqual(post.body.fromRef, { id: 'refs/heads/feat/x', repository: { slug: 'api', project: { key: 'PROJ' } } });
-  assert.deepEqual(post.body.toRef, { id: 'refs/heads/main' });
+  assert.deepEqual(post.body.toRef, { id: 'refs/heads/main', repository: { slug: 'api', project: { key: 'PROJ' } } });
 });
 
 test('pr client: an already-open pair is reused, a fork/bad-remote is refused', async () => {
@@ -138,13 +154,20 @@ test('pr client: a branch 404 surfaces as { ok:false, kind: failed } and 401 as 
   assert.match(r.error, /404/);
 });
 
-test('pr client: viewPr and findPrForBranch (client-side source matching, states order, includeClosed)', async () => {
+test('pr client: viewPr and findPrForBranch (client-side source matching, state=ALL, includeClosed)', async () => {
   const open = prJson({ fromRef: { id: 'refs/heads/feat/x' } });                                  // id 7
   const merged = prJson({ id: 2, state: 'MERGED', fromRef: { id: 'refs/heads/feat/x' } });
   const declined = prJson({ id: 3, state: 'DECLINED', fromRef: { id: 'refs/heads/feat/x' } });
+  const elsewhere = prJson({ id: 4, state: 'OPEN', fromRef: { id: 'refs/heads/elsewhere' } });
+  // The fake honors Server's single-value state query (as a real Server would): repeated state= params are not a union.
+  const byState = (u) => (/[?&]state=([^&]+)/.exec(String(u)) || [])[1] || 'OPEN';
   const f = fakeFetch([
     { match: /pull-requests\/7$/, reply: res(200, open) },
-    { match: /pull-requests\?/, reply: (_u, init) => res(200, { values: [open, merged, declined], isLastPage: true }) },
+    { match: /pull-requests\?/, reply: (u) => {
+      const state = byState(u).toUpperCase();
+      const per = { OPEN: [open, elsewhere], MERGED: [merged], DECLINED: [declined], ALL: [open, elsewhere, merged, declined] };
+      return res(200, { values: per[state] || [], isLastPage: true });
+    } },
   ]);
   serverPr._testing.setFetch(f);
   const v = await serverPr.viewPr({ prUrl: PR_URL, env: ENV, withMergeable: true });
@@ -153,7 +176,88 @@ test('pr client: viewPr and findPrForBranch (client-side source matching, states
   assert.equal(found.state, 'OPEN');
   const closed = await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, includeClosed: true, env: ENV });
   assert.equal(closed.state, 'OPEN', 'OPEN still wins with includeClosed');
-  assert.equal(await serverPr.findPrForBranch({ head: 'elsewhere', baseRepo: REPO, env: ENV }), null);
+  assert.equal(await serverPr.findPrForBranch({ head: 'nope', baseRepo: REPO, env: ENV }), null, 'no PR for an unknown branch');
+});
+
+test('pr client: a merged-only branch is found via state=ALL — repeated state= params would lose it', async () => {
+  const merged = prJson({ id: 2, state: 'MERGED', fromRef: { id: 'refs/heads/feat/x' }, toRef: { id: 'refs/heads/main' } });
+  const f = fakeFetch([
+    { match: /pull-requests\?/, reply: (u) => (/[?&]state=ALL\b/.test(String(u))
+      ? res(200, { values: [merged], isLastPage: true }) : res(200, { values: [], isLastPage: true })) },
+  ]);
+  serverPr._testing.setFetch(f);
+  const hit = await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV });
+  assert.equal(hit && hit.state, 'MERGED');
+  const listUrls = f.calls.filter((c) => /pull-requests\?/.test(c.url)).map((c) => c.url);
+  assert.ok(listUrls.length > 0 && listUrls.every((u) => /[?&]state=ALL\b/.test(u)), `one state=ALL lookup, got: ${listUrls.join(' | ')}`);
+  assert.ok(listUrls.every((u) => !/[?&]state=OPEN[^&]*&state=/.test(u)), 'never repeated state= parameters');
+});
+
+test('pr client: paging follows the server nextPageStart (a smaller limit than asked) until isLastPage', async () => {
+  const merged = prJson({ id: 12, state: 'MERGED', fromRef: { id: 'refs/heads/feat/x' }, toRef: { id: 'refs/heads/main' } });
+  // A real server may cap each page below the asked 100 and continue at nextPageStart; the old code stopped after
+  // any page with fewer than 100 rows and guessed the next start = page*100, missing the branch PR on page 2.
+  const filler = [prJson({ id: 1, fromRef: { id: 'refs/heads/other' } }), prJson({ id: 2, fromRef: { id: 'refs/heads/other' } })];
+  const f = fakeFetch([
+    { match: /pull-requests\?state=ALL&limit=100&start=0$/, reply: res(200, { values: filler, isLastPage: false, nextPageStart: 25 }) },
+    { match: /pull-requests\?state=ALL&limit=100&start=25$/, reply: res(200, { values: [merged], isLastPage: true }) },
+  ]);
+  serverPr._testing.setFetch(f);
+  const hit = await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV });
+  assert.equal(hit && hit.state, 'MERGED');
+  const urls = f.calls.filter((c) => /pull-requests\?/.test(c.url)).map((c) => c.url);
+  assert.deepEqual(urls.map((u) => /start=(\d+)$/.exec(u)[1]), ['0', '25'], 'page 2 starts where the server said, not at 100');
+});
+
+test('pr client: a personal repository (~owner) is refused with a clear message, no REST call leaves', async () => {
+  const personal = { host: 'bbs.example.com', owner: '~jdoe', repo: 'api' };
+  const f = fakeFetch([]);
+  serverPr._testing.setFetch(f);
+  assert.deepEqual(await serverPr.createPr({ base: 'main', head: 'feat/x', title: 'T', baseRepo: personal, env: ENV }),
+    { ok: false, kind: 'unsupported', error: 'Bitbucket Server personal repositories (~<name>) are not supported for pull requests: use a project repository' });
+  assert.equal(await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: personal, env: ENV }), null);
+  assert.equal(f.calls.length, 0, 'a personal repository never touches the server');
+});
+
+test('pr client: markReady PUT and closePr decline/comment request shapes; request() allowlists the host', async () => {
+  const draft = prJson({ draft: true, reviewers: [{ user: { name: 'ann' } }] });
+  const f = fakeFetch([
+    { match: /pull-requests\/7$/, method: 'GET', reply: res(200, draft) },
+    { match: /pull-requests\/7$/, method: 'PUT', reply: res(200, prJson()) },
+  ]);
+  serverPr._testing.setFetch(f);
+  assert.deepEqual(await serverPr.markReady({ prUrl: PR_URL, env: ENV }), { ok: true });
+  const put = f.calls.find((c) => c.method === 'PUT');
+  assert.equal(put.body.version, 1, 'the PUT carries the version so the update is not refused as out of date');
+  assert.equal(put.body.draft, false);
+  assert.deepEqual(put.body.reviewers, [{ user: { name: 'ann' } }]);
+
+  // closePr: a comment is POSTed first (like Cloud), the decline sends the version in the URL and the body.
+  const f2 = fakeFetch([
+    { match: /pull-requests\/7$/, reply: res(200, prJson()) },
+    { match: /pull-requests\/7\/comments$/, method: 'POST', reply: res(201, {}) },
+    { match: /pull-requests\/7\/decline/, method: 'POST', reply: res(200, {}) },
+  ]);
+  serverPr._testing.setFetch(f2);
+  assert.deepEqual(await serverPr.closePr({ prUrl: PR_URL, comment: 'superseded by #9', env: ENV }), { ok: true });
+  const decline = f2.calls.find((c) => /\/decline/.test(c.url));
+  assert.match(decline.url, /decline\?version=1$/, 'the decline names the version as a query parameter too');
+  assert.deepEqual(decline.body, { version: 1 });
+  const comment = f2.calls.find((c) => /\/comments$/.test(c.url));
+  assert.deepEqual(comment.body, { text: 'superseded by #9' });
+  // A comment that fails refuses the close instead of losing the reason.
+  const f3 = fakeFetch([
+    { match: /pull-requests\/7\/comments$/, method: 'POST', reply: res(500, { errors: [{ message: 'nope' }] }) },
+  ]);
+  serverPr._testing.setFetch(f3);
+  assert.equal((await serverPr.closePr({ prUrl: PR_URL, comment: 'why', env: ENV })).ok, false);
+
+  // request() refuses a host outside the allowlist even when a URL is handed in directly (defense in depth).
+  const f4 = fakeFetch([{ match: /bbs-else\.example|bbs\.example/, reply: res(200, prJson()) }]);
+  serverPr._testing.setFetch(f4);
+  const offList = await serverPr.viewPr({ prUrl: 'https://bbs-else.example.com/projects/PROJ/repos/api/pull-requests/7', env: ENV });
+  assert.equal(offList, null, 'a non-allow-listed host answers like an auth failure: no request leaves');
+  assert.equal(f4.calls.length, 0, 'no network call to a host outside WORCA_BB_SERVER_HOSTS');
 });
 
 test('pr client: available mirrors config; watch/check methods answer unsupported, not a crash', async () => {

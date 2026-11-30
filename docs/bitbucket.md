@@ -148,6 +148,12 @@ What does not work on Bitbucket Server (yet): **Watch PR**, the PR card's **chec
 chip reads *unknown* (Bitbucket Server exposes no synchronous mergeability). A Server PR URL is
 recognized by host allowlist only — a URL for a non-listed host is not treated as a pull request.
 
+**Supported setup.** The server must be reachable over plain **HTTPS on port 443 at the host root** (no port, no
+context path): `https://<host>/scm/...` and `https://<host>/rest/api/1.0/...`. A host serving the `scm` or REST
+paths on another port or under a context path (`https://host:8443/scm/…`, `https://host/bitbucket/scm/…`) is not
+supported — the git `http.<url>.extraHeader` match and the REST origin are both built from the bare host, so the
+token and the REST calls would miss, and the clone URL validator refuses the URL.
+
 ## Watch PR
 
 Watch PR works the same on a Bitbucket pull request as on GitHub (see [UI levels](ui-levels.md)).

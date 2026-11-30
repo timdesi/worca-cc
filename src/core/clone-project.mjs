@@ -123,7 +123,9 @@ function classify(stderr, host = 'github.com') {
       ? 'Azure DevOps refused the credential: check WORCA_ADO_TOKEN (Code: Read) and that it can see this repository'
       : isBitbucketHost(host)
         ? 'Bitbucket refused the credential: check WORCA_BB_TOKEN (Repositories: Read) and that it can see this repository'
-        : 'GitHub refused the credential: check the token or that the App is installed on this repository');
+        : isBitbucketServerHost(host)
+          ? 'Bitbucket Server refused the credential: check WORCA_BB_SERVER_TOKEN (HTTP access token, Repository: Read) and that it can see this repository'
+          : 'GitHub refused the credential: check the token or that the App is installed on this repository');
   }
   if (/Remote branch .* not found/i.test(s)) return new CloneError('not-found', 'that branch does not exist');
   if (/Repository not found|not found|404/i.test(s)) {

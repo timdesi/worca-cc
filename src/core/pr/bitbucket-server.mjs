@@ -16,7 +16,7 @@ import { parseBitbucketServerPrUrl, bitbucketServerPrUrl } from '../../shared/bi
 export { parseBitbucketServerPrUrl };
 
 export const BITBUCKET_SERVER_TIMEOUT_MS = 20_000;
-const STATE = { OPEN: 'OPEN', MERGED: 'MERGED', DECLINED: 'CLOSED', SUPERSEDED: 'CLOSED' };
+const STATE = { OPEN: 'OPEN', MERGED: 'MERGED', DECLINED: 'CLOSED' };   // SUPERSEDED is a Cloud state, not Server's
 const enc = encodeURIComponent;
 
 /** The refusal when a branch would be pushed to another repository than a Bitbucket Server base. */
@@ -35,8 +35,13 @@ function fail(kind, message, extra = {}) { const e = new Error(message); Object.
 let _fetch = (...a) => globalThis.fetch(...a);
 export const _testing = { setFetch(fn) { _fetch = fn; }, reset() { _fetch = (...a) => globalThis.fetch(...a); } };
 
-async function request(url, { method = 'GET', body, token, ok = [200, 201, 204] } = {}) {
+async function request(url, { method = 'GET', body, token, ok = [200, 201, 204], env = process.env } = {}) {
   if (!token) throw fail('auth', 'no Bitbucket Server token: set WORCA_BB_SERVER_TOKEN where worca runs');
+  let hostname = '';
+  try { hostname = new URL(url).hostname; } catch { throw fail('network', 'Bitbucket Server: invalid API URL'); }
+  if (!isBitbucketServerHost(hostname, env)) {
+    throw fail('auth', `Bitbucket Server: ${hostname} is not in WORCA_BB_SERVER_HOSTS (every caller is allow-list gated)`);
+  }
   let res;
   try {
     res = await _fetch(url, {
@@ -72,25 +77,45 @@ const toPr = (coords, pr) => ({
 
 const headRef = (head) => `refs/heads/${head}`;
 
-/** Byte `limit` rows at a time (`start`), up to `maxPages`, matching a source branch client-side: the Server's
- *  `at=<ref>` source-branch query filter returns nothing on current versions (verified), so listing + matching local. */
-async function listPrs(coords, states, token, maxPages = 5) {
+/** True when the PR's source repository is `c`'s own (a PR row may carry a source ref in another repository — a
+ *  fork's PR; forks are refused, so such a row is never ours). */
+const ownSource = (p, c) => {
+  const r = p?.fromRef?.repository;
+  return !r || (r.slug === c.slug && (!r.project || String(r.project.key).toLowerCase() === String(c.key).toLowerCase()));
+};
+
+/** A personal repository is named by its owner (~jdoe): SEG in bitbucket-server-remote.mjs and planClone do not take
+ *  a leading `~`, so worca could not read the stored PR URL back. Refuse it up front with a clear message. */
+const personalRepo = (c) => typeof c?.key === 'string' && c.key.startsWith('~');
+
+/** Byte `limit` rows at a time, paging by the server's own `nextPageStart`. `state` is ONE value (Server's `state`
+ *  query takes OPEN | DECLINED | MERGED | ALL — repeated `state=` parameters are not a union), so branch lookups ask
+ *  `ALL` and filter client-side. The server may apply a smaller limit than asked, so the next start is NOT
+ *  necessarily the last one plus the page size: follow `nextPageStart` and stop on `isLastPage`; a guard keeps an
+ *  adversarial server from spinning the loop. */
+async function listPrs(coords, state, token, env) {
   const per = 100;
   const out = [];
-  for (let page = 0; page < maxPages; page++) {
-    const start = page * per;
-    const { json } = await request(`${apiRepo(coords, `/pull-requests?${states.map((s) => `state=${s}`).join('&')}&limit=${per}&start=${start}`)}`, { token });
+  const seen = new Set();
+  let start = 0;
+  for (let guard = 0; guard < 10_000 && out.length < 10_000; guard++) {
+    if (seen.has(start)) break;
+    seen.add(start);
+    const { json } = await request(`${apiRepo(coords, `/pull-requests?${state ? `state=${state}&` : ''}limit=${per}&start=${start}`)}`, { token, env });
     const values = Array.isArray(json?.values) ? json.values : [];
     out.push(...values);
-    if (values.length < per || json?.isLastPage === true) break;
+    if (json?.isLastPage === true) break;
+    const next = Number.isSafeInteger(json?.nextPageStart) && json.nextPageStart >= 0 ? json.nextPageStart : start + values.length;
+    if (next === start) break;
+    start = next;
   }
   return out;
 }
 
 /** An existing OPEN PR for the same source+destination branch pair, else null. */
-async function findOpenFor(head, base, coords, token) {
-  const list = await listPrs(coords, ['OPEN'], token);
-  const hit = list.find((p) => p?.fromRef?.id === headRef(head) && (!base || p?.toRef?.id === headRef(base)));
+async function findOpenFor(head, base, coords, token, env) {
+  const list = await listPrs(coords, 'OPEN', token, env);
+  const hit = list.find((p) => p?.fromRef?.id === headRef(head) && ownSource(p, coords) && (!base || p?.toRef?.id === headRef(base)));
   return hit ? toPr(coords, hit) : null;
 }
 
@@ -108,6 +133,9 @@ export async function createPr({ base, head, title, body = '', baseRepo, pushRep
   if (!coords.host || !coords.key || !coords.slug || !isBitbucketServerHost(coords.host, env)) {
     return { ok: false, kind: 'failed', error: 'the base remote is not a Bitbucket Server repository' };
   }
+  if (personalRepo(coords)) {
+    return { ok: false, kind: 'unsupported', error: 'Bitbucket Server personal repositories (~<name>) are not supported for pull requests: use a project repository' };
+  }
   if (pushRepo) {
     const pc = coordsOf(pushRepo);
     if (pc.host !== coords.host
@@ -119,20 +147,20 @@ export async function createPr({ base, head, title, body = '', baseRepo, pushRep
   const token = readBitbucketServerCredentials(env).write;
   try {
     // An open PR for this branch pair is reused as-is (Server answers a duplicate create with an error).
-    const found = await findOpenFor(head, base, coords, token);
+    const found = await findOpenFor(head, base, coords, token, env);
     if (found) return { ok: true, url: found.url, number: found.number, existed: true };
     const payload = {
       title: title || head, description: body || title || head,
       fromRef: { id: headRef(head), repository: { slug: coords.slug, project: { key: coords.key } } },
-      toRef: { id: headRef(base) },
+      toRef: { id: headRef(base), repository: { slug: coords.slug, project: { key: coords.key } } },
       ...(draft === true ? { draft: true } : {}),
     };
-    const { json } = await request(apiRepo(coords, '/pull-requests'), { method: 'POST', body: payload, token });
+    const { json } = await request(apiRepo(coords, '/pull-requests'), { method: 'POST', body: payload, token, env });
     if (!Number.isInteger(json?.id)) return { ok: false, kind: 'failed', error: 'Bitbucket Server answered without a pull request id' };
     return { ok: true, url: bitbucketServerPrUrl(coords, json.id), number: json.id, existed: false };
   } catch (e) {
     if (e?.status === 400 || e?.status === 409) {
-      const dup = await findOpenFor(head, base, coords, token).catch(() => null);
+      const dup = await findOpenFor(head, base, coords, token, env).catch(() => null);
       if (dup) return { ok: true, url: dup.url, number: dup.number, existed: true };
     }
     return { ok: false, kind: e?.kind === 'auth' ? 'auth' : 'failed', error: e?.message || String(e) };
@@ -146,7 +174,7 @@ export async function viewPr({ prUrl, withMergeable = false, env = process.env }
   if (!p) return null;
   try {
     const token = readBitbucketServerCredentials(env).read;
-    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token });
+    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token, env });
     const pr = toPr(p, json);
     if (!pr.state || pr.number == null) return null;
     return pr;
@@ -154,16 +182,19 @@ export async function viewPr({ prUrl, withMergeable = false, env = process.env }
 }
 
 /** { state: OPEN|MERGED, url, number, isDraft, mergeable } | null — OPEN first, then MERGED, `includeClosed` adds
- *  DECLINED / SUPERSEDED (CLOSED). Never throws. */
+ *  DECLINED (CLOSED). Server's `state` query takes ONE value, so this asks `state=ALL` and matches client-side
+ *  (Superseded does not exist on Server). Never throws. */
 export async function findPrForBranch({ head, baseRepo, includeClosed = false, withMergeable = false, env = process.env } = {}) {
   const coords = coordsOf(baseRepo);
   if (!head || !coords.host || !coords.key || !coords.slug) return null;
+  if (personalRepo(coords)) return null;
   try {
     const token = readBitbucketServerCredentials(env).read;
-    const states = includeClosed ? ['OPEN', 'MERGED', 'DECLINED', 'SUPERSEDED'] : ['OPEN', 'MERGED'];
-    const list = (await listPrs(coords, states, token)).filter((p) => p?.fromRef?.id === headRef(head));
+    const want = includeClosed ? ['OPEN', 'MERGED', 'DECLINED'] : ['OPEN', 'MERGED'];
+    const list = (await listPrs(coords, 'ALL', token, env))
+      .filter((p) => p?.fromRef?.id === headRef(head) && ownSource(p, coords) && want.includes(p?.state));
     const pick = (st) => list.find((p) => p?.state === st);
-    const hit = pick('OPEN') || pick('MERGED') || (includeClosed && (pick('DECLINED') || pick('SUPERSEDED'))) || null;
+    const hit = pick('OPEN') || pick('MERGED') || (includeClosed && pick('DECLINED')) || null;
     return hit ? toPr(coords, hit) : null;
   } catch { return null; }
 }
@@ -174,7 +205,7 @@ export async function markReady({ prUrl, env = process.env } = {}) {
   if (!p) return { ok: false, error: 'invalid Bitbucket Server pull request URL' };
   const token = readBitbucketServerCredentials(env).write;
   try {
-    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token });
+    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token, env });
     if (json?.draft !== true) return { ok: true };
     const body = {
       title: json.title, description: json.description || '', version: json.version || 0,
@@ -182,19 +213,27 @@ export async function markReady({ prUrl, env = process.env } = {}) {
       reviewers: Array.isArray(json.reviewers) ? json.reviewers.map((r) => r.user?.name).filter(Boolean).map((name) => ({ user: { name } })) : [],
       draft: false,
     };
-    await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { method: 'PUT', body, token });
+    await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { method: 'PUT', body, token, env });
     return { ok: true };
   } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
 }
 
-/** D24: decline a PR. REST 1.0 takes the version only; a decline comment is not wired here (`comment` is ignored). */
+/** D24: decline a PR. REST 1.0 takes the version both as a query parameter (default −1, so a body-only decline can be
+ *  refused as out of date) and in the body; a `comment` is POSTed as a PR comment first, like the Cloud decline. */
 export async function closePr({ prUrl, comment = '', env = process.env } = {}) {
   const p = parseBitbucketServerPrUrl(prUrl);
   if (!p) return { ok: false, error: 'invalid Bitbucket Server pull request URL' };
   const token = readBitbucketServerCredentials(env).write;
   try {
-    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token });
-    await request(`${apiRepo(p, `/pull-requests/${p.number}/decline`)}`, { method: 'POST', body: { version: json.version || 0 }, token });
+    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token, env });
+    const version = json?.version || 0;
+    if (comment) {
+      const c = await request(`${apiRepo(p, `/pull-requests/${p.number}/comments`)}`,
+        { method: 'POST', body: { text: comment }, token, env }).catch(() => null);
+      if (!c) return { ok: false, error: 'Bitbucket Server refused to post the close comment; the pull request was not closed' };
+    }
+    await request(`${apiRepo(p, `/pull-requests/${p.number}/decline?version=${version}`)}`,
+      { method: 'POST', body: { version }, token, env });
     return { ok: true };
   } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
 }
