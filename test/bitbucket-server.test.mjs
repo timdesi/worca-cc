@@ -2,7 +2,8 @@
 // Self-hosted Bitbucket Server (Data Center) support: the shared URL parser, the credentials module
 // (host allowlist, Bearer token → per-call git http.extraHeader, strip), the forge routing, host-credentials'
 // gitEnvFor arm, and the PR REST client (via an injectable fetch) — create (reuse/fork/404), view, find-by-branch,
-// available, and the explicit unsupported answers for watch/checks. Offline.
+// available, the PR Watch snapshot + checks read (#1792, faked REST against the live contract we probed), and the
+// explicit unsupported answers for comment/thread writes. Offline.
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as shared from '../src/shared/bitbucket-server-remote.mjs';
@@ -10,6 +11,7 @@ import * as cred from '../src/core/bitbucket-server-credentials.mjs';
 import * as forge from '../src/core/forge.mjs';
 import { gitEnvFor, stripHostCredentials, hostLookupNeeded } from '../src/core/host-credentials.mjs';
 import * as serverPr from '../src/core/pr/bitbucket-server.mjs';
+import { collectTriggers } from '../src/core/pr-watch.mjs';
 import { withEnv } from './helpers/with-env.mjs';
 
 const HOSTS = { WORCA_BB_SERVER_HOSTS: 'bbs.example.com,bbs.test' };
@@ -392,17 +394,134 @@ test('pr client: an open limit window holds lookups, never the reads inside a wr
   }
 });
 
-test('pr client: available mirrors config; watch/check methods answer unsupported, not a crash', async () => {
+test('pr client: available mirrors config; comment/thread writes answer unsupported, not a crash', async () => {
   assert.equal((await serverPr.available({ env: ENV })).ok, true);
   assert.equal((await serverPr.available({ env: { WORCA_BB_SERVER_TOKEN: 't' } })).ok, false);
   assert.equal((await serverPr.available({ env: { WORCA_BB_SERVER_HOSTS: 'bbs.example.com' } })).ok, false);
-  assert.equal(serverPr.prCheckFacts(), null);
-  assert.equal(serverPr.prWatchSnapshot().ok, false);
   assert.equal((await serverPr.failedBuildLog()).ok, false);
   assert.equal((await serverPr.requeueEvaluation()).ok, false);
   assert.equal((await serverPr.replyToThread()).ok, false);
   assert.equal((await serverPr.prComment()).ok, false);
   await withEnv(ENV, async () => assert.equal((await serverPr.available()).ok, true));
+});
+
+// ── PR Watch + checks (#1792): the live REST contract, faked ────────────────
+// PR detail: /pull-requests/7 (fromRef/toRef carry latestCommit); head/base build status on
+// /rest/build-status/latest/commits/{sha}; comments+approvals on /pull-requests/7/activities; behind on
+// /compare/commits?from=HEAD&to=BASE. Probe-verified against a real Bitbucket Server (Data Center).
+const HEAD = 'a'.repeat(40); const BASE = 'b'.repeat(40);
+const watchPr = (extra = {}) => ({ id: 7, state: 'OPEN', version: 3, title: 'T', draft: false,
+  fromRef: { id: 'refs/heads/feat/x', latestCommit: HEAD, repository: { slug: 'api', project: { key: 'PROJ' } } },
+  toRef: { id: 'refs/heads/main', latestCommit: BASE }, author: { user: { name: 'ILD1SF3', slug: 'ild1sf3' } },
+  reviewers: [], ...extra });
+const status = (state, name = 'CI') => ({ state, name, key: `${name}-k`, url: `https://jenkins.example/job/${name}`,
+  description: `${name} ${state}`, dateAdded: 1_700_000_000_000 });
+const page = (values) => ({ values, isLastPage: true, size: values.length, start: 0 });
+const WATCH_ROUTES = [
+  { match: /pull-requests\/7$/, reply: res(200, watchPr()) },
+  { match: /rest\/build-status\/latest\/commits\/aaaa/, reply: res(200, page([status('FAILED')])) },
+  { match: /rest\/build-status\/latest\/commits\/bbbb/, reply: res(200, page([status('SUCCESSFUL')])) },
+  { match: /compare\/commits/, reply: res(200, { size: 1, isLastPage: true }) },
+  { match: /pull-requests\/7\/activities/, reply: res(200, page([
+    { id: 11, action: 'COMMENTED', createdAt: 1_700_000_000_000, user: { name: 'reviewbot' },
+      comment: { id: 21, version: 1, text: 'please fix the widget',
+        author: { name: 'reviewbot', user: { name: 'reviewbot' } }, createdDate: 1_700_000_000_000, updatedDate: 1_700_000_000_000 } },
+    { id: 12, action: 'APPROVED', createdAt: 1_700_000_000_000, user: { name: 'ann' } },
+  ])) },
+];
+
+test('prWatchSnapshot: PR detail + build status + activities feed the gh snapshot shape', async () => {
+  serverPr._testing.setFetch(fakeFetch(WATCH_ROUTES));
+  const snap = await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV });
+  assert.equal(snap.ok, true, snap.error);
+  const pr = snap.pr;
+  assert.deepEqual(
+    { state: pr.state, branch: pr.branch, headSha: pr.headSha, base: pr.base, baseSha: pr.baseSha,
+      author: pr.author.login, mergeable: pr.mergeable, behindBy: pr.behindBy },
+    { state: 'OPEN', branch: 'feat/x', headSha: HEAD, base: 'main', baseSha: BASE,
+      author: 'ILD1SF3', mergeable: 'UNKNOWN', behindBy: 1 });
+  assert.deepEqual(pr.baseFailing, [], 'the base head passes, so nothing is inherited');
+  assert.deepEqual(pr.basePassing, ['CI']);
+  assert.equal(pr.baseSettled, true);
+  assert.equal(pr.contexts.length, 1);
+  const c = pr.contexts[0];
+  assert.deepEqual(
+    { type: c.type, context: c.context, state: c.state, isRequired: c.isRequired, headSha: c.headSha, targetUrl: c.targetUrl },
+    { type: 'status', context: 'CI', state: 'FAILURE', isRequired: false, headSha: HEAD, targetUrl: 'https://jenkins.example/job/CI' });
+  assert.equal(pr.comments.length, 1, 'the COMMENTED activity becomes one PR comment (the APPROVED one does not)');
+  assert.deepEqual(
+    { id: pr.comments[0].databaseId, body: pr.comments[0].body, login: pr.comments[0].author.login, association: pr.comments[0].authorAssociation },
+    { id: 21, body: 'please fix the widget', login: 'reviewbot', association: 'MEMBER' });
+  assert.equal(pr.threads.length, 0);
+  assert.equal(pr.reviews.length, 0, 'Server has no changes-requested, so a review never fires on its own');
+});
+
+// The live AI-PR-reviewer contract on #5673: the author's own tool posts two PR-level comments as the author
+// account — a "/ai-review" command and an "## AI Review - <sha>" report (markdown body, no anchor/thread). Both
+// are COMMENTED activities, so both arrive as PR comments; they trigger a fix run only through the project's
+// trusted-reviewer allowlist (a PR-level comment the author's account posts is discussion by default).
+const AI_REVIEW_COMMENT = (id, text) => ({ action: 'COMMENTED', createdAt: 1_700_000_010_000,
+  user: { name: 'ILD1SF3', slug: 'ild1sf3' },
+  comment: { id, version: 0, text, author: { name: 'ILD1SF3', slug: 'ild1sf3', user: { name: 'ILD1SF3', slug: 'ild1sf3' } },
+    createdDate: 1_700_000_010_000, updatedDate: 1_700_000_010_000 } });
+
+test('prWatchSnapshot: the AI-PR-reviewer comments (posted as the author) stay readable and reach the allowlisted triage', async () => {
+  const review = '## AI Review - 51515151\n\n### Issues found\n\n1. handle the missing edge case in `parse()`';
+  serverPr._testing.setFetch(fakeFetch([
+    { match: /pull-requests\/7$/, reply: res(200, watchPr()) },
+    { match: /\/activities/, reply: res(200, page([AI_REVIEW_COMMENT(6282510, review), AI_REVIEW_COMMENT(6282530, '/ai-review')])) },
+  ]));
+  const snap = await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV });
+  assert.equal(snap.ok, true, snap.error);
+  // Both the command and the report arrive as PR comments, authored as the PR author (normLogin folds the case).
+  assert.deepEqual(snap.pr.comments.map((c) => [c.databaseId, c.author.login, c.authorAssociation]), [
+    [6282510, 'ILD1SF3', 'MEMBER'], [6282530, 'ILD1SF3', 'MEMBER']]);
+  assert.equal(snap.pr.comments[0].body, review, 'markdown body passes through untouched');
+  // Default (no allowlist): the author's own PR-level comments are discussion — nothing fires.
+  assert.equal(collectTriggers(snap.pr, []).fire, false, 'unlisted by default');
+  // Option 2: the user's Server login on watch.trustedReviewers — each comment goes to the change-request triage.
+  const allowed = collectTriggers(snap.pr, [], { trustedLogins: ['ILD1SF3'] });
+  assert.equal(allowed.fire, true);
+  assert.deepEqual(allowed.comments.map((c) => c.databaseId), [6282510, 6282530]);
+  assert.deepEqual(collectTriggers(snap.pr, [], { trustedLogins: ['ild1sf3'] }).comments.map((c) => c.databaseId),
+    [6282510, 6282530], 'Server slugs/names compare case-insensitively');
+});
+
+test('prWatchSnapshot: a closed PR answers minimal facts; the checks read refuses it', async () => {
+  serverPr._testing.setFetch(fakeFetch([
+    { match: /pull-requests\/7$/, reply: res(200, { ...watchPr(), state: 'MERGED', fromRef: { ...watchPr().fromRef }, toRef: { ...watchPr().toRef } }) },
+  ]));
+  const snap = await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV });
+  assert.equal(snap.ok, true, snap.error);
+  assert.equal(snap.pr.state, 'MERGED');
+  assert.deepEqual(snap.pr.contexts, []);
+  assert.deepEqual(snap.pr.comments, []);
+  assert.equal(await serverPr.prCheckFacts({ prUrl: PR_URL, env: ENV }), null, 'a closed PR has no checks');
+});
+
+test('prCheckFacts: the card rolls up build statuses; draft and base are named', async () => {
+  serverPr._testing.setFetch(fakeFetch(WATCH_ROUTES));
+  const f = await serverPr.prCheckFacts({ prUrl: PR_URL, env: ENV });
+  assert.deepEqual(
+    { mergeable: f.mergeable, mergeState: f.mergeState, reviewDecision: f.reviewDecision, draft: f.draft, base: f.base },
+    { mergeable: 'UNKNOWN', mergeState: null, reviewDecision: null, draft: false, base: 'main' });
+  assert.deepEqual(f.baseFailing, []);
+  assert.equal(f.items.length, 1);
+  assert.equal(f.items[0].state, 'FAILURE');
+});
+
+test('prWatchSnapshot: a network failure is a failed read; a 429 is a rate limit; a bad URL is refused', async () => {
+  serverPr._testing.setFetch(fakeFetch([{ match: /pull-requests\/7$/, reply: () => { throw new Error('boom'); } }]));
+  const net = await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV });
+  assert.equal(net.ok, false);
+  assert.equal(net.class, 'failed');
+  serverPr._testing.setFetch(fakeFetch([{ match: /pull-requests\/7$/, reply: res(429, { errors: [{ message: 'slow down' }] }) }]));
+  const lim = await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV });
+  assert.equal(lim.ok, false);
+  assert.equal(lim.class, 'rate-limit');
+  const bad = await serverPr.prWatchSnapshot({ prUrl: 'https://bitbucket.org/x/y/pull-requests/7', env: ENV });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.class, 'failed');
 });
 
 
