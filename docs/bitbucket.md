@@ -154,6 +154,10 @@ paths on another port or under a context path (`https://host:8443/scm/…`, `htt
 supported — the git `http.<url>.extraHeader` match and the REST origin are both built from the bare host, so the
 token and the REST calls would miss, and the clone URL validator refuses the URL.
 
+Pull requests work on **project repositories** only (`/projects/<KEY>/repos/<slug>`). A personal repository
+(`/users/<name>/repos/<slug>`, project key `~<name>`) is refused with a message when Worca would open a pull
+request, and reads as having none.
+
 ## Watch PR
 
 Watch PR works the same on a Bitbucket pull request as on GitHub (see [UI levels](ui-levels.md)).
