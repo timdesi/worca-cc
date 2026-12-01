@@ -12,12 +12,17 @@
 // /** @typedef {import('./azure.mjs').PrCreateResult} PrCreateResult */
 import { readBitbucketServerCredentials, bitbucketServerHosts, isBitbucketServerHost } from '../bitbucket-server-credentials.mjs';
 import { parseBitbucketServerPrUrl, bitbucketServerPrUrl } from '../../shared/bitbucket-server-remote.mjs';
+import { limitBlocked, noteLimited, readLimitKey, RateLimitedError, _testing as limitsTesting } from '../host-rate-limit.mjs';
 
 export { parseBitbucketServerPrUrl };
 
 export const BITBUCKET_SERVER_TIMEOUT_MS = 20_000;
 const STATE = { OPEN: 'OPEN', MERGED: 'MERGED', DECLINED: 'CLOSED' };   // SUPERSEDED is a Cloud state, not Server's
 const enc = encodeURIComponent;
+// A branch lookup reads at most this many pages: `at` + `direction=OUTGOING` already narrow the listing to one
+// branch's PRs, so the ceiling only bounds a server that ignores the filter.
+const PAGE_SIZE = 100;
+const MAX_PAGES = 5;
 
 /** The refusal when a branch would be pushed to another repository than a Bitbucket Server base. */
 export function forkRefusal(baseRepo) {
@@ -33,14 +38,28 @@ const apiRepo = (c, tail = '') => `https://${c.host}/rest/api/1.0/projects/${enc
 function fail(kind, message, extra = {}) { const e = new Error(message); Object.assign(e, { kind }, extra); return e; }
 
 let _fetch = (...a) => globalThis.fetch(...a);
-export const _testing = { setFetch(fn) { _fetch = fn; }, reset() { _fetch = (...a) => globalThis.fetch(...a); } };
+export const _testing = {
+  // A scripted fetch sees today's calls: no limit window, unless a test names a dir (host-rate-limit useDir).
+  setFetch(fn) { _fetch = fn; limitsTesting.suspendUnlessDir(); },
+  reset() { _fetch = (...a) => globalThis.fetch(...a); limitsTesting.resume(); },
+};
 
+/**
+ * One REST call. Throws Error{kind:'auth'|'network'|'timeout'|'failed'|'rate-limited', status?, body?}. A GET makes no
+ * request while the host's limit window is open; a 429 records the window (Retry-After honoured) and throws
+ * RateLimitedError. The window is keyed by readLimitKey, the key the PR status store checks before a lookup.
+ */
 async function request(url, { method = 'GET', body, token, ok = [200, 201, 204], env = process.env } = {}) {
   if (!token) throw fail('auth', 'no Bitbucket Server token: set WORCA_BB_SERVER_TOKEN where worca runs');
   let hostname = '';
   try { hostname = new URL(url).hostname; } catch { throw fail('network', 'Bitbucket Server: invalid API URL'); }
   if (!isBitbucketServerHost(hostname, env)) {
     throw fail('auth', `Bitbucket Server: ${hostname} is not in WORCA_BB_SERVER_HOSTS (every caller is allow-list gated)`);
+  }
+  const limitKey = readLimitKey(hostname);
+  if (method === 'GET') {
+    const blocked = limitBlocked(limitKey);
+    if (blocked) throw new RateLimitedError({ ...limitKey, retryAt: blocked.until });
   }
   let res;
   try {
@@ -58,6 +77,10 @@ async function request(url, { method = 'GET', body, token, ok = [200, 201, 204],
     throw fail(e?.name === 'TimeoutError' ? 'timeout' : 'network', `Bitbucket Server unreachable: ${e?.message || e}`);
   }
   if (res.status === 401 || res.status === 403) throw fail('auth', `Bitbucket Server refused the token (${res.status})`, { status: res.status });
+  if (res.status === 429) {
+    const { until } = noteLimited(limitKey, { retryAfter: res.headers?.get?.('retry-after') });
+    throw new RateLimitedError({ ...limitKey, retryAt: until, message: 'Bitbucket Server 429: rate limit reached' });
+  }
   let json = null;
   if (res.status !== 204) { try { json = await res.json(); } catch { json = null; } }
   if (!ok.includes(res.status)) {
@@ -78,35 +101,35 @@ const toPr = (coords, pr) => ({
 const headRef = (head) => `refs/heads/${head}`;
 
 /** True when the PR's source repository is `c`'s own (a PR row may carry a source ref in another repository — a
- *  fork's PR; forks are refused, so such a row is never ours). */
+ *  fork's PR; forks are refused, so such a row is never ours). Key and slug compare case-insensitively, like the
+ *  pushRepo check in createPr. */
+const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const ownSource = (p, c) => {
   const r = p?.fromRef?.repository;
-  return !r || (r.slug === c.slug && (!r.project || String(r.project.key).toLowerCase() === String(c.key).toLowerCase()));
+  return !r || (same(r.slug, c.slug) && (!r.project || same(r.project.key, c.key)));
 };
 
 /** A personal repository is named by its owner (~jdoe): SEG in bitbucket-server-remote.mjs and planClone do not take
  *  a leading `~`, so worca could not read the stored PR URL back. Refuse it up front with a clear message. */
 const personalRepo = (c) => typeof c?.key === 'string' && c.key.startsWith('~');
 
-/** Byte `limit` rows at a time, paging by the server's own `nextPageStart`. `state` is ONE value (Server's `state`
- *  query takes OPEN | DECLINED | MERGED | ALL — repeated `state=` parameters are not a union), so branch lookups ask
- *  `ALL` and filter client-side. The server may apply a smaller limit than asked, so the next start is NOT
- *  necessarily the last one plus the page size: follow `nextPageStart` and stop on `isLastPage`; a guard keeps an
- *  adversarial server from spinning the loop. */
-async function listPrs(coords, state, token, env) {
-  const per = 100;
+/** The PRs whose source is `head` in this repository, newest first. `at` + `direction=OUTGOING` filter server-side
+ *  (OUTGOING: the branch is the source, in this repository), so a lookup reads one branch's PRs, not the repository's
+ *  history; callers still match fromRef and ownSource client-side. `state` is ONE value (OPEN | DECLINED | MERGED |
+ *  ALL — repeated `state=` parameters are not a union). The server may apply a smaller limit than asked, so pages
+ *  follow its `nextPageStart` until `isLastPage`, at most MAX_PAGES. Throws request() errors; a listing without
+ *  `values` throws 'failed' (a strict lookup must not read it as "no PR"). */
+async function branchPrs(coords, head, state, token, env) {
   const out = [];
-  const seen = new Set();
   let start = 0;
-  for (let guard = 0; guard < 10_000 && out.length < 10_000; guard++) {
-    if (seen.has(start)) break;
-    seen.add(start);
-    const { json } = await request(`${apiRepo(coords, `/pull-requests?${state ? `state=${state}&` : ''}limit=${per}&start=${start}`)}`, { token, env });
-    const values = Array.isArray(json?.values) ? json.values : [];
-    out.push(...values);
-    if (json?.isLastPage === true) break;
-    const next = Number.isSafeInteger(json?.nextPageStart) && json.nextPageStart >= 0 ? json.nextPageStart : start + values.length;
-    if (next === start) break;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const q = `state=${state}&at=${enc(headRef(head))}&direction=OUTGOING&order=NEWEST&limit=${PAGE_SIZE}&start=${start}`;
+    const { json } = await request(apiRepo(coords, `/pull-requests?${q}`), { token, env });
+    if (!Array.isArray(json?.values)) throw fail('failed', 'malformed Bitbucket Server pull request listing');
+    out.push(...json.values);
+    if (json.isLastPage === true) break;
+    const next = Number.isSafeInteger(json.nextPageStart) ? json.nextPageStart : start + json.values.length;
+    if (next <= start) break;
     start = next;
   }
   return out;
@@ -114,7 +137,7 @@ async function listPrs(coords, state, token, env) {
 
 /** An existing OPEN PR for the same source+destination branch pair, else null. */
 async function findOpenFor(head, base, coords, token, env) {
-  const list = await listPrs(coords, 'OPEN', token, env);
+  const list = await branchPrs(coords, head, 'OPEN', token, env);
   const hit = list.find((p) => p?.fromRef?.id === headRef(head) && ownSource(p, coords) && (!base || p?.toRef?.id === headRef(base)));
   return hit ? toPr(coords, hit) : null;
 }
@@ -167,36 +190,45 @@ export async function createPr({ base, head, title, body = '', baseRepo, pushRep
   }
 }
 
-/** { state: OPEN|MERGED|CLOSED, url, number, isDraft, mergeable } | null — never throws. `withMergeable` is accepted
- *  but Server exposes no synchronous mergeability, so mergeable stays UNKNOWN. */
-export async function viewPr({ prUrl, withMergeable = false, env = process.env } = {}) {
+/** A failed lookup: null (a failure reads as "no PR"), or with `strict` the classified error. A 404 is always null.
+ *  Same contract as pr/bitbucket.mjs and pr/azure.mjs: lookupPrForBranch asks with `strict` so the PR status store
+ *  never records a failed read as "no PR". */
+function lookupFailure(e, strict) {
+  if (!strict || e?.status === 404) return null;
+  throw e?.kind ? e : fail('failed', e?.message || String(e));
+}
+
+/** { state: OPEN|MERGED|CLOSED, url, number, isDraft, mergeable } | null — never throws, unless `strict` (then only a
+ *  404 is null and every other failure throws its request() error). `withMergeable` is accepted but Server exposes no
+ *  synchronous mergeability, so mergeable stays UNKNOWN. */
+export async function viewPr({ prUrl, withMergeable = false, env = process.env, strict = false } = {}) {
   const p = parseBitbucketServerPrUrl(prUrl);
   if (!p) return null;
   try {
     const token = readBitbucketServerCredentials(env).read;
     const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token, env });
     const pr = toPr(p, json);
-    if (!pr.state || pr.number == null) return null;
+    if (!pr.state || pr.number == null) throw fail('failed', 'malformed Bitbucket Server pull request');
     return pr;
-  } catch { return null; }
+  } catch (e) { return lookupFailure(e, strict); }
 }
 
 /** { state: OPEN|MERGED, url, number, isDraft, mergeable } | null — OPEN first, then MERGED, `includeClosed` adds
- *  DECLINED (CLOSED). Server's `state` query takes ONE value, so this asks `state=ALL` and matches client-side
- *  (Superseded does not exist on Server). Never throws. */
-export async function findPrForBranch({ head, baseRepo, includeClosed = false, withMergeable = false, env = process.env } = {}) {
+ *  DECLINED (CLOSED). Server's `state` query takes ONE value, so this asks `state=ALL` for the branch and matches
+ *  client-side (Superseded does not exist on Server). Never throws, unless `strict` (see viewPr). */
+export async function findPrForBranch({ head, baseRepo, includeClosed = false, withMergeable = false, env = process.env, strict = false } = {}) {
   const coords = coordsOf(baseRepo);
   if (!head || !coords.host || !coords.key || !coords.slug) return null;
   if (personalRepo(coords)) return null;
   try {
     const token = readBitbucketServerCredentials(env).read;
     const want = includeClosed ? ['OPEN', 'MERGED', 'DECLINED'] : ['OPEN', 'MERGED'];
-    const list = (await listPrs(coords, 'ALL', token, env))
+    const list = (await branchPrs(coords, head, 'ALL', token, env))
       .filter((p) => p?.fromRef?.id === headRef(head) && ownSource(p, coords) && want.includes(p?.state));
     const pick = (st) => list.find((p) => p?.state === st);
     const hit = pick('OPEN') || pick('MERGED') || (includeClosed && pick('DECLINED')) || null;
     return hit ? toPr(coords, hit) : null;
-  } catch { return null; }
+  } catch (e) { return lookupFailure(e, strict); }
 }
 
 /** D24: mark a draft PR ready. PUT re-sends title/description/refs/version so the update cannot clear them. */

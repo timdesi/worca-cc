@@ -199,14 +199,104 @@ test('pr client: paging follows the server nextPageStart (a smaller limit than a
   // any page with fewer than 100 rows and guessed the next start = page*100, missing the branch PR on page 2.
   const filler = [prJson({ id: 1, fromRef: { id: 'refs/heads/other' } }), prJson({ id: 2, fromRef: { id: 'refs/heads/other' } })];
   const f = fakeFetch([
-    { match: /pull-requests\?state=ALL&limit=100&start=0$/, reply: res(200, { values: filler, isLastPage: false, nextPageStart: 25 }) },
-    { match: /pull-requests\?state=ALL&limit=100&start=25$/, reply: res(200, { values: [merged], isLastPage: true }) },
+    { match: /pull-requests\?state=ALL&.*&start=0$/, reply: res(200, { values: filler, isLastPage: false, nextPageStart: 25 }) },
+    { match: /pull-requests\?state=ALL&.*&start=25$/, reply: res(200, { values: [merged], isLastPage: true }) },
   ]);
   serverPr._testing.setFetch(f);
   const hit = await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV });
   assert.equal(hit && hit.state, 'MERGED');
   const urls = f.calls.filter((c) => /pull-requests\?/.test(c.url)).map((c) => c.url);
   assert.deepEqual(urls.map((u) => /start=(\d+)$/.exec(u)[1]), ['0', '25'], 'page 2 starts where the server said, not at 100');
+});
+
+test('pr client: branch lookups filter server-side (at + direction=OUTGOING) and read at most 5 pages', async () => {
+  const f = fakeFetch([{ match: /pull-requests\?/, reply: res(200, { values: [], isLastPage: true }) }]);
+  serverPr._testing.setFetch(f);
+  assert.equal(await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV }), null);
+  await serverPr.createPr({ base: 'main', head: 'feat/x', title: 'T', baseRepo: REPO, env: ENV }).catch(() => null);
+  const lists = f.calls.filter((c) => /pull-requests\?/.test(c.url)).map((c) => new URL(c.url).searchParams);
+  assert.deepEqual(lists.map((q) => q.get('state')), ['ALL', 'OPEN'], 'lookup asks ALL, the create duplicate check OPEN');
+  for (const q of lists) {
+    assert.equal(q.get('at'), 'refs/heads/feat/x');
+    assert.equal(q.get('direction'), 'OUTGOING');
+  }
+
+  // A server that ignores the filter and never says isLastPage costs at most 5 requests, not the whole history.
+  let n = 0;
+  const endless = fakeFetch([{ match: /pull-requests\?/, reply: () => {
+    n += 1;
+    return res(200, { values: [prJson({ id: 100 + n, fromRef: { id: 'refs/heads/other' } })], isLastPage: false, nextPageStart: n * 100 });
+  } }]);
+  serverPr._testing.setFetch(endless);
+  assert.equal(await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV }), null);
+  assert.equal(endless.calls.length, 5);
+});
+
+test('pr client: a same-named branch in another repository is never ours; own repo matches case-insensitively', async () => {
+  const fork = prJson({ id: 5, fromRef: { id: 'refs/heads/feat/x', repository: { slug: 'api', project: { key: 'OTHER' } } } });
+  const forkSlug = prJson({ id: 6, fromRef: { id: 'refs/heads/feat/x', repository: { slug: 'api-fork', project: { key: 'PROJ' } } } });
+  const f = fakeFetch([
+    { match: /pull-requests\?/, reply: res(200, { values: [fork, forkSlug], isLastPage: true }) },
+    { match: /pull-requests$/, method: 'POST', reply: res(201, prJson({ id: 9 })) },
+  ]);
+  serverPr._testing.setFetch(f);
+  assert.equal(await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV }), null, 'a fork PR is not this branch\'s PR');
+  const r = await serverPr.createPr({ base: 'main', head: 'feat/x', title: 'T', baseRepo: REPO, env: ENV });
+  assert.deepEqual(r, { ok: true, url: PR_URL.replace('/7', '/9'), number: 9, existed: false }, 'a fork PR is not reused');
+
+  const mixed = prJson({ fromRef: { id: 'refs/heads/feat/x', repository: { slug: 'API', project: { key: 'proj' } } } });
+  serverPr._testing.setFetch(fakeFetch([{ match: /pull-requests\?/, reply: res(200, { values: [mixed], isLastPage: true }) }]));
+  assert.equal((await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV }))?.number, 7);
+});
+
+test('pr client: strict lookups throw classified errors; without strict a failure reads null; 404 is always null', async () => {
+  const fail500 = fakeFetch([{ match: /./, reply: res(500, { errors: [{ message: 'boom' }] }) }]);
+  serverPr._testing.setFetch(fail500);
+  assert.equal(await serverPr.viewPr({ prUrl: PR_URL, env: ENV }), null);
+  assert.equal(await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV }), null);
+  await assert.rejects(serverPr.viewPr({ prUrl: PR_URL, env: ENV, strict: true }), { kind: 'failed', status: 500 });
+  await assert.rejects(serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV, strict: true }), { kind: 'failed' });
+
+  serverPr._testing.setFetch(fakeFetch([{ match: /./, reply: res(404, { errors: [{ message: 'gone' }] }) }]));
+  assert.equal(await serverPr.viewPr({ prUrl: PR_URL, env: ENV, strict: true }), null, 'a 404 is "no PR"');
+
+  serverPr._testing.setFetch(fakeFetch([{ match: /./, reply: res(401, {}) }]));
+  await assert.rejects(serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV, strict: true }), { kind: 'auth' });
+
+  serverPr._testing.setFetch(async () => { throw new TypeError('fetch failed'); });
+  await assert.rejects(serverPr.viewPr({ prUrl: PR_URL, env: ENV, strict: true }), { kind: 'network' });
+
+  serverPr._testing.setFetch(fakeFetch([{ match: /./, reply: res(200, { id: 7 }) }]));
+  await assert.rejects(serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV, strict: true }), { kind: 'failed' },
+    'a listing without values is a failure, not "no PR"');
+  await assert.rejects(serverPr.viewPr({ prUrl: PR_URL, env: ENV, strict: true }), { kind: 'failed' }, 'a PR without a state too');
+
+  const before = Date.now();
+  serverPr._testing.setFetch(async () => ({ status: 429, ok: false, headers: { get: (k) => (k === 'retry-after' ? '120' : null) },
+    json: async () => ({}) }));
+  await assert.rejects(serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV, strict: true }), (e) => {
+    assert.equal(e.kind, 'rate-limited');
+    assert.ok(e.retryAt >= before + 119_000, `retryAt honours Retry-After, got ${e.retryAt - before} ms`);
+    return true;
+  });
+});
+
+test('git-info: a failed Bitbucket Server lookup is a failure, never "no PR" (the PR status store keeps its answer)', async () => {
+  const gi = await import('../src/core/git-info.mjs');
+  await withEnv(ENV, async () => {
+    serverPr._testing.setFetch(fakeFetch([{ match: /./, reply: res(503, {}) }]));
+    assert.deepEqual(await gi.lookupPrForBranch({ projectDir: '/nonexistent', head: 'feat/x', prUrl: PR_URL }), { ok: false, reason: 'failed' });
+    serverPr._testing.setFetch(async () => ({ status: 429, ok: false, headers: { get: () => null }, json: async () => ({}) }));
+    const limited = await gi.lookupPrForBranch({ projectDir: '/nonexistent', head: 'feat/x', prUrl: PR_URL });
+    assert.equal(limited.ok, false);
+    assert.equal(limited.reason, 'rate-limited');
+    assert.ok(Number.isFinite(limited.retryAt));
+    serverPr._testing.setFetch(fakeFetch([
+      { match: /pull-requests\/7$/, reply: res(200, prJson({ state: 'MERGED' })) },
+    ]));
+    assert.deepEqual(await gi.lookupPrForBranch({ projectDir: '/nonexistent', head: 'feat/x', prUrl: PR_URL }),
+      { ok: true, pr: { state: 'MERGED', url: PR_URL, number: 7, isDraft: false, mergeable: 'UNKNOWN' } });
+  });
 });
 
 test('pr client: a personal repository (~owner) is refused with a clear message, no REST call leaves', async () => {
@@ -245,12 +335,19 @@ test('pr client: markReady PUT and closePr decline/comment request shapes; reque
   assert.deepEqual(decline.body, { version: 1 });
   const comment = f2.calls.find((c) => /\/comments$/.test(c.url));
   assert.deepEqual(comment.body, { text: 'superseded by #9' });
-  // A comment that fails refuses the close instead of losing the reason.
+  // A comment that fails refuses the close instead of losing the reason: the PR GET answers, the comment POST is
+  // refused, and no decline is sent.
   const f3 = fakeFetch([
+    { match: /pull-requests\/7$/, method: 'GET', reply: res(200, prJson()) },
     { match: /pull-requests\/7\/comments$/, method: 'POST', reply: res(500, { errors: [{ message: 'nope' }] }) },
+    { match: /pull-requests\/7\/decline/, method: 'POST', reply: res(200, {}) },
   ]);
   serverPr._testing.setFetch(f3);
-  assert.equal((await serverPr.closePr({ prUrl: PR_URL, comment: 'why', env: ENV })).ok, false);
+  const refused = await serverPr.closePr({ prUrl: PR_URL, comment: 'why', env: ENV });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /close comment/, 'the refusal names the comment, not an unrouted request');
+  assert.ok(f3.calls.some((c) => /\/comments$/.test(c.url)), 'the comment POST was attempted');
+  assert.equal(f3.calls.some((c) => /\/decline/.test(c.url)), false, 'no decline after a failed comment');
 
   // request() refuses a host outside the allowlist even when a URL is handed in directly (defense in depth).
   const f4 = fakeFetch([{ match: /bbs-else\.example|bbs\.example/, reply: res(200, prJson()) }]);
@@ -283,6 +380,7 @@ test('git-info: a server remote dispatches createPr into the Bitbucket Server cl
   });
   const post = { body: null, auth: null };
   serverPr._testing.setFetch(async (url, init = {}) => {
+    if ((init.method || 'GET') === 'GET') return res(200, { values: [], isLastPage: true });   // no open PR to reuse
     post.body = init.body ? JSON.parse(init.body) : null; post.auth = init.headers?.authorization;
     return { status: 201, ok: true, headers: { get: () => null }, json: async () => prJson({ id: 9 }) };
   });
