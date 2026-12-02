@@ -58,9 +58,10 @@ export function linkTargetOf(url) {
   } catch { return null; }
 }
 
-/** A PR Watch PR can follow (#619): a canonical github.com PR, an Azure DevOps one, or a Bitbucket Cloud one. */
+/** A PR Watch PR can follow (#619, #1792): every forge with a watch client — github.com, Azure DevOps,
+ *  Bitbucket Cloud, and Bitbucket Server (an allow-listed host). One gate, like forgeOfPrUrl. */
 export function watchablePrUrl(value) {
-  return !!(parseGithubPrUrl(value) || parseAzurePrUrl(value) || parseBitbucketPrUrl(value));
+  return !!forgeOfPrUrl(value);
 }
 
 /**

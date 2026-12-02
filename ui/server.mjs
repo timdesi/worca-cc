@@ -6488,7 +6488,7 @@ async function automationDraftPr(pipelineId, { draft = true, actor = 'automation
   if (!base) return { ok: false, error: 'the run has no base branch' };
   const out = await createPrWithDraftRetry(createRunPr, { id: pipelineId, state, target, base, draft, actor }, onDraftFallback);
   if (!out.ok) return { ok: false, error: out.error };
-  if (!out.pr.existed && watchablePrUrl(out.pr.url)) {   // a PR a person already opened keeps its own Watch state
+  if (!out.pr.existed && forgeOfPrUrl(out.pr.url)) {   // a PR a person already opened keeps its own Watch state
     try {
       setWatch({ prUrl: out.pr.url, pipelineId: out.pipelineIdForPr, memberKey: '', pushRemote: out.pushRemote, enabled: true, enabledBy: actor });
       broadcast(prWatchFrame(out.pipelineIdForPr, null));
@@ -6498,7 +6498,7 @@ async function automationDraftPr(pipelineId, { draft = true, actor = 'automation
   return { ok: true, url: out.pr.url, fellBack: !!out.fellBack, existed: !!out.pr.existed, newDraft: !!out.newDraft };
 }
 /** A workspace run's PRs, one per changed member (src/core/workspace-prs.mjs openWorkspaceRunPrs). */
-const automationWorkspacePrs = (id, state, opts) => openWorkspaceRunPrs(id, state, opts, { prStateMembers, branchExists, commitsAhead, prTargetFor, createRunPr, watchablePrUrl, setWatch, broadcast, prWatchFrame, kickPrWatch, crosslinkMemberPrs, readPipelineStateById, appendAuditById });
+const automationWorkspacePrs = (id, state, opts) => openWorkspaceRunPrs(id, state, opts, { prStateMembers, branchExists, commitsAhead, prTargetFor, createRunPr, forgeOfPrUrl, setWatch, broadcast, prWatchFrame, kickPrWatch, crosslinkMemberPrs, readPipelineStateById, appendAuditById });
 const automationHost = {
   listIssues: async ({ repo, since, etag }) => {
     const q = new URLSearchParams({ state: 'open', sort: 'updated', direction: 'asc', since, per_page: '50' });

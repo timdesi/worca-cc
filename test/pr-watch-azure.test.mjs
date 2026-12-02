@@ -96,10 +96,16 @@ const settledSnapshot = async (opts) => {
 // Every build check re-run once already: what the watcher sees after its re-runs failed again.
 const rerunDone = (pr) => pr.contexts.filter((c) => c.type === 'check').map((c) => `rerun:check:${c.name}@${pr.headSha}`);
 
-test('watchablePrUrl takes github.com and Azure DevOps PRs only', () => {
+test('watchablePrUrl: every forge with a watch client passes (github, Azure, Bitbucket Cloud, allow-listed Server)', () => {
   assert.equal(watchablePrUrl(PR), true);
   assert.equal(watchablePrUrl('https://acme.visualstudio.com/Shop/_git/api/pullrequest/3'), true);
   assert.equal(watchablePrUrl('https://github.com/acme/app/pull/7'), true);
+  assert.equal(watchablePrUrl('https://bitbucket.org/acme/api/pull-requests/12'), true);
+  const prev = process.env.WORCA_BB_SERVER_HOSTS; process.env.WORCA_BB_SERVER_HOSTS = 'bbs.example.com';
+  try { assert.equal(watchablePrUrl('https://bbs.example.com/projects/PROJ/repos/api/pull-requests/7'), true, 'a Server PR on an allow-listed host'); }
+  finally { if (prev === undefined) delete process.env.WORCA_BB_SERVER_HOSTS; else process.env.WORCA_BB_SERVER_HOSTS = prev; }
+  // Not watchable: an unknown host's Server URL (not allow-listed), a GHE host, GitLab, nothing.
+  assert.equal(watchablePrUrl('https://bbs.example.com/projects/PROJ/repos/api/pull-requests/7'), false, 'Server host not allow-listed here');
   for (const bad of ['https://ghe.corp/acme/app/pull/7', 'https://gitlab.com/a/b/-/merge_requests/1', null]) assert.equal(watchablePrUrl(bad), false, String(bad));
 });
 
