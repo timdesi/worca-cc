@@ -357,6 +357,41 @@ test('pr client: markReady PUT and closePr decline/comment request shapes; reque
   assert.equal(f4.calls.length, 0, 'no network call to a host outside WORCA_BB_SERVER_HOSTS');
 });
 
+test('pr client: an open limit window holds lookups, never the reads inside a write (create, mark ready, close)', async () => {
+  const limits = await import('../src/core/host-rate-limit.mjs');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'bbs-limits-'));
+  try {
+    const f = fakeFetch([
+      { match: /pull-requests\?state=OPEN&/, reply: res(200, { values: [], isLastPage: true }) },
+      { match: /pull-requests$/, method: 'POST', reply: res(201, prJson({ id: 8 })) },
+      { match: /pull-requests\/7$/, method: 'GET', reply: res(200, prJson({ draft: true })) },
+      { match: /pull-requests\/7$/, method: 'PUT', reply: res(200, prJson()) },
+      { match: /pull-requests\/7\/comments$/, method: 'POST', reply: res(201, {}) },
+      { match: /pull-requests\/7\/decline/, method: 'POST', reply: res(200, {}) },
+    ]);
+    serverPr._testing.setFetch(f);
+    limits._testing.useDir(dir);
+    limits.noteLimited(limits.readLimitKey('bbs.example.com'), { retryAfter: '600' });
+
+    await assert.rejects(serverPr.viewPr({ prUrl: PR_URL, env: ENV, strict: true }), { kind: 'rate-limited' });
+    assert.equal(f.calls.length, 0, 'a lookup waits for the window: no request leaves');
+
+    const created = await serverPr.createPr({ base: 'main', head: 'feat/x', title: 'T', baseRepo: REPO, env: ENV });
+    assert.equal(created.ok, true, `createPr is not held: ${created.error || ''}`);
+    assert.ok(f.calls.some((c) => c.method === 'GET' && /state=OPEN&/.test(c.url)), 'the duplicate check still ran');
+    assert.deepEqual(await serverPr.markReady({ prUrl: PR_URL, env: ENV }), { ok: true });
+    assert.ok(f.calls.some((c) => c.method === 'PUT'), 'mark ready read the PR and sent the PUT');
+    assert.deepEqual(await serverPr.closePr({ prUrl: PR_URL, comment: 'why', env: ENV }), { ok: true });
+    assert.ok(f.calls.some((c) => /\/decline/.test(c.url)), 'close read the PR and declined it');
+  } finally {
+    limits._testing.reset();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('pr client: available mirrors config; watch/check methods answer unsupported, not a crash', async () => {
   assert.equal((await serverPr.available({ env: ENV })).ok, true);
   assert.equal((await serverPr.available({ env: { WORCA_BB_SERVER_TOKEN: 't' } })).ok, false);
