@@ -46,10 +46,11 @@ export const _testing = {
 
 /**
  * One REST call. Throws Error{kind:'auth'|'network'|'timeout'|'failed'|'rate-limited', status?, body?}. A GET makes no
- * request while the host's limit window is open; a 429 records the window (Retry-After honoured) and throws
- * RateLimitedError. The window is keyed by readLimitKey, the key the PR status store checks before a lookup.
+ * request while the host's limit window is open (`gate: false` for a read inside a write: writes are never held); a
+ * 429 records the window (Retry-After honoured) and throws RateLimitedError. The window is keyed by readLimitKey, the
+ * key the PR status store checks before a lookup.
  */
-async function request(url, { method = 'GET', body, token, ok = [200, 201, 204], env = process.env } = {}) {
+async function request(url, { method = 'GET', body, token, ok = [200, 201, 204], env = process.env, gate = true } = {}) {
   if (!token) throw fail('auth', 'no Bitbucket Server token: set WORCA_BB_SERVER_TOKEN where worca runs');
   let hostname = '';
   try { hostname = new URL(url).hostname; } catch { throw fail('network', 'Bitbucket Server: invalid API URL'); }
@@ -57,7 +58,7 @@ async function request(url, { method = 'GET', body, token, ok = [200, 201, 204],
     throw fail('auth', `Bitbucket Server: ${hostname} is not in WORCA_BB_SERVER_HOSTS (every caller is allow-list gated)`);
   }
   const limitKey = readLimitKey(hostname);
-  if (method === 'GET') {
+  if (gate && method === 'GET') {
     const blocked = limitBlocked(limitKey);
     if (blocked) throw new RateLimitedError({ ...limitKey, retryAt: blocked.until });
   }
@@ -118,13 +119,13 @@ const personalRepo = (c) => typeof c?.key === 'string' && c.key.startsWith('~');
  *  history; callers still match fromRef and ownSource client-side. `state` is ONE value (OPEN | DECLINED | MERGED |
  *  ALL — repeated `state=` parameters are not a union). The server may apply a smaller limit than asked, so pages
  *  follow its `nextPageStart` until `isLastPage`, at most MAX_PAGES. Throws request() errors; a listing without
- *  `values` throws 'failed' (a strict lookup must not read it as "no PR"). */
-async function branchPrs(coords, head, state, token, env) {
+ *  `values` throws 'failed' (a strict lookup must not read it as "no PR"). `req` is request()'s { token, env, gate }. */
+async function branchPrs(coords, head, state, req) {
   const out = [];
   let start = 0;
   for (let page = 0; page < MAX_PAGES; page++) {
     const q = `state=${state}&at=${enc(headRef(head))}&direction=OUTGOING&order=NEWEST&limit=${PAGE_SIZE}&start=${start}`;
-    const { json } = await request(apiRepo(coords, `/pull-requests?${q}`), { token, env });
+    const { json } = await request(apiRepo(coords, `/pull-requests?${q}`), req);
     if (!Array.isArray(json?.values)) throw fail('failed', 'malformed Bitbucket Server pull request listing');
     out.push(...json.values);
     if (json.isLastPage === true) break;
@@ -135,9 +136,9 @@ async function branchPrs(coords, head, state, token, env) {
   return out;
 }
 
-/** An existing OPEN PR for the same source+destination branch pair, else null. */
+/** An existing OPEN PR for the same source+destination branch pair, else null. Part of a create (a write): never held. */
 async function findOpenFor(head, base, coords, token, env) {
-  const list = await branchPrs(coords, head, 'OPEN', token, env);
+  const list = await branchPrs(coords, head, 'OPEN', { token, env, gate: false });
   const hit = list.find((p) => p?.fromRef?.id === headRef(head) && ownSource(p, coords) && (!base || p?.toRef?.id === headRef(base)));
   return hit ? toPr(coords, hit) : null;
 }
@@ -223,7 +224,7 @@ export async function findPrForBranch({ head, baseRepo, includeClosed = false, w
   try {
     const token = readBitbucketServerCredentials(env).read;
     const want = includeClosed ? ['OPEN', 'MERGED', 'DECLINED'] : ['OPEN', 'MERGED'];
-    const list = (await branchPrs(coords, head, 'ALL', token, env))
+    const list = (await branchPrs(coords, head, 'ALL', { token, env }))
       .filter((p) => p?.fromRef?.id === headRef(head) && ownSource(p, coords) && want.includes(p?.state));
     const pick = (st) => list.find((p) => p?.state === st);
     const hit = pick('OPEN') || pick('MERGED') || (includeClosed && pick('DECLINED')) || null;
@@ -237,7 +238,7 @@ export async function markReady({ prUrl, env = process.env } = {}) {
   if (!p) return { ok: false, error: 'invalid Bitbucket Server pull request URL' };
   const token = readBitbucketServerCredentials(env).write;
   try {
-    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token, env });
+    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token, env, gate: false });   // part of a write: never held
     if (json?.draft !== true) return { ok: true };
     const body = {
       title: json.title, description: json.description || '', version: json.version || 0,
@@ -257,7 +258,7 @@ export async function closePr({ prUrl, comment = '', env = process.env } = {}) {
   if (!p) return { ok: false, error: 'invalid Bitbucket Server pull request URL' };
   const token = readBitbucketServerCredentials(env).write;
   try {
-    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token, env });
+    const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token, env, gate: false });   // part of a write: never held
     const version = json?.version || 0;
     if (comment) {
       const c = await request(`${apiRepo(p, `/pull-requests/${p.number}/comments`)}`,
