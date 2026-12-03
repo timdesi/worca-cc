@@ -408,7 +408,7 @@ test('pr client: available mirrors config; comment/thread writes answer unsuppor
 // ── PR Watch + checks (#1792): the live REST contract, faked ────────────────
 // PR detail: /pull-requests/7 (fromRef/toRef carry latestCommit); head/base build status on
 // /rest/build-status/latest/commits/{sha}; comments+approvals on /pull-requests/7/activities; behind on
-// /compare/commits?from=HEAD&to=BASE. Probe-verified against a real Bitbucket Server (Data Center).
+// /compare/commits?from=BASE&to=HEAD (the base commits the head lacks); mergeability on /pull-requests/7/merge.
 const HEAD = 'a'.repeat(40); const BASE = 'b'.repeat(40);
 const watchPr = (extra = {}) => ({ id: 7, state: 'OPEN', version: 3, title: 'T', draft: false,
   fromRef: { id: 'refs/heads/feat/x', latestCommit: HEAD, repository: { slug: 'api', project: { key: 'PROJ' } } },
@@ -417,11 +417,16 @@ const watchPr = (extra = {}) => ({ id: 7, state: 'OPEN', version: 3, title: 'T',
 const status = (state, name = 'CI') => ({ state, name, key: `${name}-k`, url: `https://jenkins.example/job/${name}`,
   description: `${name} ${state}`, dateAdded: 1_700_000_000_000 });
 const page = (values) => ({ values, isLastPage: true, size: values.length, start: 0 });
+const commit = (n) => ({ id: String(n).repeat(40).slice(0, 40) });
 const WATCH_ROUTES = [
   { match: /pull-requests\/7$/, reply: res(200, watchPr()) },
+  { match: /pull-requests\/7\/merge$/, reply: res(200, { canMerge: true, conflicted: false, outcome: 'CLEAN', vetoes: [] }) },
   { match: /rest\/build-status\/latest\/commits\/aaaa/, reply: res(200, page([status('FAILED')])) },
   { match: /rest\/build-status\/latest\/commits\/bbbb/, reply: res(200, page([status('SUCCESSFUL')])) },
-  { match: /compare\/commits/, reply: res(200, { size: 1, isLastPage: true }) },
+  // The base commits the head lacks: from=BASE&to=HEAD. The other direction (the head's own commits) answers
+  // differently, so a swapped query shows in behindBy.
+  { match: new RegExp(`compare/commits\\?from=${BASE}&to=${HEAD}&`), reply: res(200, page([commit(1), commit(2)])) },
+  { match: /compare\/commits/, reply: res(200, page([commit(3), commit(4), commit(5), commit(6), commit(7)])) },
   { match: /pull-requests\/7\/activities/, reply: res(200, page([
     { id: 11, action: 'COMMENTED', createdAt: 1_700_000_000_000, user: { name: 'reviewbot' },
       comment: { id: 21, version: 1, text: 'please fix the widget',
@@ -439,7 +444,7 @@ test('prWatchSnapshot: PR detail + build status + activities feed the gh snapsho
     { state: pr.state, branch: pr.branch, headSha: pr.headSha, base: pr.base, baseSha: pr.baseSha,
       author: pr.author.login, mergeable: pr.mergeable, behindBy: pr.behindBy },
     { state: 'OPEN', branch: 'feat/x', headSha: HEAD, base: 'main', baseSha: BASE,
-      author: 'ILD1SF3', mergeable: 'UNKNOWN', behindBy: 1 });
+      author: 'ILD1SF3', mergeable: 'MERGEABLE', behindBy: 2 });
   assert.deepEqual(pr.baseFailing, [], 'the base head passes, so nothing is inherited');
   assert.deepEqual(pr.basePassing, ['CI']);
   assert.equal(pr.baseSettled, true);
@@ -500,14 +505,67 @@ test('prWatchSnapshot: a closed PR answers minimal facts; the checks read refuse
 });
 
 test('prCheckFacts: the card rolls up build statuses; draft and base are named', async () => {
-  serverPr._testing.setFetch(fakeFetch(WATCH_ROUTES));
+  const calls = fakeFetch(WATCH_ROUTES);
+  serverPr._testing.setFetch(calls);
   const f = await serverPr.prCheckFacts({ prUrl: PR_URL, env: ENV });
+  assert.equal(calls.calls.some((c) => /\/activities/.test(c.url)), false, 'the card does not page the comment feed');
   assert.deepEqual(
     { mergeable: f.mergeable, mergeState: f.mergeState, reviewDecision: f.reviewDecision, draft: f.draft, base: f.base },
-    { mergeable: 'UNKNOWN', mergeState: null, reviewDecision: null, draft: false, base: 'main' });
+    { mergeable: 'MERGEABLE', mergeState: null, reviewDecision: null, draft: false, base: 'main' });
   assert.deepEqual(f.baseFailing, []);
   assert.equal(f.items.length, 1);
   assert.equal(f.items[0].state, 'FAILURE');
+});
+
+// Routes with one route replaced (same `match` source) or added in front.
+const watchRoutes = (...over) => [...over, ...WATCH_ROUTES.filter((r) => !over.some((o) => String(o.match) === String(r.match)))];
+const MERGE = /pull-requests\/7\/merge$/;
+
+test('prWatchSnapshot: a conflicted merge check is CONFLICTING and fires the conflict trigger; the verdict is kept per commit pair', async () => {
+  const f = fakeFetch(watchRoutes({ match: MERGE, reply: res(200, { canMerge: false, conflicted: true, outcome: 'CONFLICTED', vetoes: [] }) }));
+  serverPr._testing.setFetch(f);
+  const snap = await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV });
+  assert.equal(snap.ok, true, snap.error);
+  assert.equal(snap.pr.mergeable, 'CONFLICTING');
+  const t = collectTriggers(snap.pr, []);
+  assert.equal(t.fire, true);
+  assert.deepEqual(t.conflict, { base: 'main', baseSha: BASE });
+  await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV });
+  assert.equal(f.calls.filter((c) => /\/merge$/.test(c.url)).length, 1, 'the same head and base are not asked twice');
+  assert.equal((await serverPr.viewPr({ prUrl: PR_URL, env: ENV, withMergeable: true })).mergeable, 'CONFLICTING',
+    'prMergeable (create and Resolve) reads the same verdict');
+});
+
+test('mergeability: vetoes alone are not a conflict; a refused or failed check is UNKNOWN; a 429 is not swallowed', async () => {
+  const outcome = async (reply) => {
+    serverPr._testing.setFetch(fakeFetch(watchRoutes({ match: MERGE, reply })));
+    return (await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV })).pr?.mergeable;
+  };
+  assert.equal(await outcome(res(200, { canMerge: false, conflicted: false, outcome: 'CLEAN', vetoes: [{ summaryMessage: 'needs 2 approvals' }] })),
+    'MERGEABLE', 'a missing approval is a veto, not a conflict');
+  assert.equal(await outcome(res(200, { canMerge: false, conflicted: false, outcome: 'UNKNOWN' })), 'UNKNOWN');
+  assert.equal(await outcome(res(409, { errors: [{ message: 'not open' }] })), 'UNKNOWN');
+  assert.equal(await outcome(res(500, {})), 'UNKNOWN');
+  serverPr._testing.setFetch(fakeFetch(watchRoutes({ match: MERGE, reply: res(429, {}) })));
+  assert.equal((await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV })).class, 'rate-limit');
+  // findPrForBranch reads it from the listing row's commits, like viewPr.
+  serverPr._testing.setFetch(fakeFetch(watchRoutes(
+    { match: /pull-requests\?state=ALL&/, reply: res(200, page([watchPr()])) },
+    { match: MERGE, reply: res(200, { canMerge: false, conflicted: true, outcome: 'CONFLICTED' }) })));
+  assert.equal((await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV, withMergeable: true })).mergeable, 'CONFLICTING');
+  assert.equal((await serverPr.findPrForBranch({ head: 'feat/x', baseRepo: REPO, env: ENV })).mergeable, 'UNKNOWN', 'only when asked');
+});
+
+test('prWatchSnapshot: behindBy counts the base commits the head lacks (from=base&to=head), one page at most', async () => {
+  const f = fakeFetch(WATCH_ROUTES);
+  serverPr._testing.setFetch(f);
+  const snap = await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV });
+  assert.equal(snap.pr.behindBy, 2, 'the base commits, not the head\'s own');
+  const compare = f.calls.find((c) => /compare\/commits/.test(c.url));
+  assert.match(compare.url, new RegExp(`from=${BASE}&to=${HEAD}&limit=100$`));
+  // An up-to-date head lacks no base commit: behindBy 0, so the "merge the base in first" path stays quiet.
+  serverPr._testing.setFetch(fakeFetch(watchRoutes({ match: new RegExp(`compare/commits\\?from=${BASE}&to=${HEAD}&`), reply: res(200, page([])) })));
+  assert.equal((await serverPr.prWatchSnapshot({ prUrl: PR_URL, env: ENV })).pr.behindBy, 0);
 });
 
 test('prWatchSnapshot: a network failure is a failed read; a 429 is a rate limit; a bad URL is refused', async () => {

@@ -7,8 +7,8 @@
 // Auth (bitbucket-server-credentials.mjs): the Bearer HTTP access token from WORCA_BB_SERVER_TOKEN (or split
 // _READ_TOKEN/_WRITE_TOKEN); the header only ever goes to an allow-listed Bitbucket Server host. Scope: no fork
 // PRs, and no comment/thread WRITE side (replyToThread, prComment answer "not supported"), but PR Watch and the
-// checks read ARE implemented (#1792) from the PR detail, the per-commit build status, the activities feed and
-// /compare/commits. Server exposes no synchronous mergeability, so mergeable is UNKNOWN.
+// checks read ARE implemented (#1792) from the PR detail, the per-commit build status, the activities feed,
+// /compare/commits and the PR's merge check (mergeability).
 //
 // /** @typedef {import('./azure.mjs').PrCreateResult} PrCreateResult */
 import { readBitbucketServerCredentials, bitbucketServerHosts, isBitbucketServerHost } from '../bitbucket-server-credentials.mjs';
@@ -38,11 +38,18 @@ const apiRepo = (c, tail = '') => `https://${c.host}/rest/api/1.0/projects/${enc
 
 function fail(kind, message, extra = {}) { const e = new Error(message); Object.assign(e, { kind }, extra); return e; }
 
+// Merge-check verdicts per commit pair: a bounded memo, like pr/bitbucket.mjs, so a watch poll does not ask again
+// for an unchanged PR.
+const MEMO_MAX = 500;
+const mergeMemo = new Map();
+const remember = (map, key, value) => { if (map.size >= MEMO_MAX) map.clear(); map.set(key, value); return value; };
+const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
 let _fetch = (...a) => globalThis.fetch(...a);
 export const _testing = {
   // A scripted fetch sees today's calls: no limit window, unless a test names a dir (host-rate-limit useDir).
-  setFetch(fn) { _fetch = fn; limitsTesting.suspendUnlessDir(); },
-  reset() { _fetch = (...a) => globalThis.fetch(...a); limitsTesting.resume(); },
+  setFetch(fn) { _fetch = fn; mergeMemo.clear(); limitsTesting.suspendUnlessDir(); },
+  reset() { _fetch = (...a) => globalThis.fetch(...a); mergeMemo.clear(); limitsTesting.resume(); },
 };
 
 /**
@@ -97,7 +104,7 @@ const toPr = (coords, pr) => ({
   url: bitbucketServerPrUrl(coords, pr?.id),
   number: Number.isInteger(pr?.id) ? pr.id : null,
   isDraft: pr?.draft === true,
-  mergeable: 'UNKNOWN',   // Server exposes no synchronous mergeability on the bare PR object
+  mergeable: 'UNKNOWN',   // the bare PR object carries none: `withMergeable` asks the merge check (mergeableOf)
 });
 
 const headRef = (head) => `refs/heads/${head}`;
@@ -200,9 +207,31 @@ function lookupFailure(e, strict) {
   throw e?.kind ? e : fail('failed', e?.message || String(e));
 }
 
+/**
+ * MERGEABLE | CONFLICTING | UNKNOWN for an OPEN PR: Server's merge check (GET …/pull-requests/{id}/merge, REPO_READ)
+ * at the PR's current head and base commits. `outcome` CONFLICTED (or `conflicted`) is a conflict and CLEAN is
+ * mergeable; `canMerge` is not read, because a veto (missing approvals, a failing build) is not a conflict. A verdict
+ * is kept per commit pair. Throws only a 429 (the watcher backs off on it); any other failure, including the 409 for a
+ * PR that is no longer open, is UNKNOWN.
+ */
+async function mergeableOf(c, number, headSha, baseSha, token, env) {
+  if (!Number.isSafeInteger(number) || number <= 0) return 'UNKNOWN';
+  if (!SHA_RE.test(String(headSha || '')) || !SHA_RE.test(String(baseSha || ''))) return 'UNKNOWN';
+  const key = `${c.host}/${c.key}/${c.slug}#${number}@${headSha}..${baseSha}`.toLowerCase();
+  if (mergeMemo.has(key)) return mergeMemo.get(key);
+  try {
+    const { json } = await request(apiRepo(c, `/pull-requests/${number}/merge`), { token, env });
+    if (json?.conflicted === true || json?.outcome === 'CONFLICTED') return remember(mergeMemo, key, 'CONFLICTING');
+    return json?.outcome === 'CLEAN' ? remember(mergeMemo, key, 'MERGEABLE') : 'UNKNOWN';
+  } catch (e) {
+    if (e?.status === 429) throw e;
+    return 'UNKNOWN';
+  }
+}
+
 /** { state: OPEN|MERGED|CLOSED, url, number, isDraft, mergeable } | null — never throws, unless `strict` (then only a
- *  404 is null and every other failure throws its request() error). `withMergeable` is accepted but Server exposes no
- *  synchronous mergeability, so mergeable stays UNKNOWN. */
+ *  404 is null and every other failure throws its request() error). `withMergeable` asks an OPEN PR's merge check
+ *  (one more call); otherwise mergeable is UNKNOWN. */
 export async function viewPr({ prUrl, withMergeable = false, env = process.env, strict = false } = {}) {
   const p = parseBitbucketServerPrUrl(prUrl);
   if (!p) return null;
@@ -211,13 +240,14 @@ export async function viewPr({ prUrl, withMergeable = false, env = process.env, 
     const { json } = await request(`${apiRepo(p, `/pull-requests/${p.number}`)}`, { token, env });
     const pr = toPr(p, json);
     if (!pr.state || pr.number == null) throw fail('failed', 'malformed Bitbucket Server pull request');
-    return pr;
+    return withMergeable && pr.state === 'OPEN'
+      ? { ...pr, mergeable: await mergeableOf(p, pr.number, json.fromRef?.latestCommit, json.toRef?.latestCommit, token, env) } : pr;
   } catch (e) { return lookupFailure(e, strict); }
 }
 
 /** { state: OPEN|MERGED, url, number, isDraft, mergeable } | null — OPEN first, then MERGED, `includeClosed` adds
  *  DECLINED (CLOSED). Server's `state` query takes ONE value, so this asks `state=ALL` for the branch and matches
- *  client-side (Superseded does not exist on Server). Never throws, unless `strict` (see viewPr). */
+ *  client-side (Superseded does not exist on Server). `withMergeable` as in viewPr. Never throws, unless `strict`. */
 export async function findPrForBranch({ head, baseRepo, includeClosed = false, withMergeable = false, env = process.env, strict = false } = {}) {
   const coords = coordsOf(baseRepo);
   if (!head || !coords.host || !coords.key || !coords.slug) return null;
@@ -229,7 +259,10 @@ export async function findPrForBranch({ head, baseRepo, includeClosed = false, w
       .filter((p) => p?.fromRef?.id === headRef(head) && ownSource(p, coords) && want.includes(p?.state));
     const pick = (st) => list.find((p) => p?.state === st);
     const hit = pick('OPEN') || pick('MERGED') || (includeClosed && pick('DECLINED')) || null;
-    return hit ? toPr(coords, hit) : null;
+    if (!hit) return null;
+    const pr = toPr(coords, hit);
+    return withMergeable && pr.state === 'OPEN'
+      ? { ...pr, mergeable: await mergeableOf(coords, pr.number, hit.fromRef?.latestCommit, hit.toRef?.latestCommit, token, env) } : pr;
   } catch (e) { return lookupFailure(e, strict); }
 }
 
@@ -277,9 +310,9 @@ export async function closePr({ prUrl, comment = '', env = process.env } = {}) {
 // REST 1.0 sources: the PR detail (state, fromRef/toRef with their latestCommit, author, reviewers), the per-commit
 // build status (GET /rest/build-status/latest/commits/{sha} — host-wide, no project/repo path; anything that posts
 // there, typically Jenkins, becomes a check), the PR activities feed (PR-level and inline comments plus approvals —
-// /comments needs a `path`, so activities doubles for both), and /compare/commits for how far behind the head is.
-// Server exposes no synchronous mergeability or "changes requested", so mergeable stays UNKNOWN and the review list
-// stays empty (the card's reviewDecision is null, like Cloud without changes_requested). Writing comments/threads
+// /comments needs a `path`, so activities doubles for both), /compare/commits for how far behind the head is, and the
+// PR's merge check for conflicts (mergeableOf). Server has no "changes requested", so the review list stays empty
+// (the card's reviewDecision is null, like Cloud without changes_requested). Writing comments/threads
 // (replyToThread, prComment, failedBuildLog, requeueEvaluation) stays unsupported — the watcher aborts a fix run
 // gracefully when those cannot help.
 const STATUS_STATE = { SUCCESSFUL: 'SUCCESS', FAILED: 'FAILURE', INPROGRESS: 'PENDING' };
@@ -317,7 +350,7 @@ function statusContexts(statuses, headSha) {
     isRequired: false, headSha }));
 }
 const failedContext = (c) => c.state === 'FAILURE' || c.state === 'ERROR';
-const NO_BASE = Object.freeze({ failing: [], passing: [], pending: [], settled: true });
+const NO_BASE = Object.freeze({ baseFailing: [], basePassing: [], basePending: [], baseSettled: true });
 /** The base branch head's build statuses, by the same names; `settled` once none still runs. */
 function baseResultsOf(statuses) {
   const sets = { failing: new Set(), passing: new Set(), pending: new Set() };
@@ -327,10 +360,12 @@ function baseResultsOf(statuses) {
   }
   return { baseFailing: [...sets.failing], basePassing: [...sets.passing], basePending: [...sets.pending], baseSettled: sets.pending.size === 0 };
 }
-/** Base commits the PR head lacks (one compare; 0 when unknown). Only read to sort a finished failure. */
+/** How many base commits the PR head lacks. /compare/commits lists the commits reachable from `from` but not from
+ *  `to`, so it is from=base&to=head (from=head&to=base would count the head's own commits, which every PR has). One
+ *  page, so at most 100; 0 when unknown, like Cloud's include/exclude read. Only read to sort a finished failure. */
 async function behindOf(coords, baseSha, headSha, token, env) {
-  const { json } = await request(`${apiRepo(coords, `/compare/commits?from=${headSha}&to=${baseSha}&limit=0`)}`, { token, env });
-  return Number.isSafeInteger(json?.size) ? json.size : 0;
+  const { json } = await request(`${apiRepo(coords, `/compare/commits?from=${enc(baseSha)}&to=${enc(headSha)}&limit=100`)}`, { token, env });
+  return Array.isArray(json?.values) ? json.values.length : 0;
 }
 /** The PRs activities feed, paged like listPrs (nextPageStart; start+size on older servers). */
 async function activitiesOf(coords, number, token, env) {
@@ -366,8 +401,9 @@ function commentsOf(acts) {
   return [...best.values()];
 }
 
-/** The PR and everything watch/checks read. null on a malformed PR or a fork row. */
-async function snapshotFacts(coords, number, env) {
+/** The PR and everything watch/checks read. null on a malformed PR or a fork row. `comments: false` (the checks
+ *  card) skips the activities feed. */
+async function snapshotFacts(coords, number, env, { comments: withComments = true } = {}) {
   const token = readBitbucketServerCredentials(env).read;
   const { json } = await request(`${apiRepo(coords, `/pull-requests/${number}`)}`, { token, env });
   const state = STATE[json?.state];
@@ -381,17 +417,20 @@ async function snapshotFacts(coords, number, env) {
     draft: json?.draft === true, mergeable: 'UNKNOWN', behindBy: 0,
     baseFailing: [], basePassing: [], basePending: [], baseSettled: true };
   if (state !== 'OPEN') return { facts, contexts: [], comments: [], closed: true };
-  const contexts = statusContexts(await buildStatusesAt(coords.host, headSha, token, env), headSha);
+  const [statuses, mergeable] = await Promise.all([
+    buildStatusesAt(coords.host, headSha, token, env),
+    mergeableOf(coords, number, headSha, baseSha, token, env),
+  ]);
+  const contexts = statusContexts(statuses, headSha);
   // The base tip's results and how far behind the PR is only sort a finished failure (collectTriggers, the checks
   // line's "also failing on main"): without one, both reads are skipped to keep the poll small.
-  const [acts, baseRes, behind] = contexts.some(failedContext)
-    ? await Promise.all([
-        activitiesOf(coords, number, token, env),
-        baseSha ? opt(buildStatusesAt(coords.host, baseSha, token, env).then((s) => baseResultsOf(s)), NO_BASE) : Promise.resolve(NO_BASE),
-        baseSha ? opt(behindOf(coords, baseSha, headSha, token, env), 0) : Promise.resolve(0),
-      ])
-    : [await activitiesOf(coords, number, token, env), NO_BASE, 0];
-  return { facts: { ...facts, ...baseRes, behindBy: behind }, contexts, comments: commentsOf(acts), closed: false };
+  const sortFailure = contexts.some(failedContext) && baseSha;
+  const [acts, baseRes, behind] = await Promise.all([
+    withComments ? activitiesOf(coords, number, token, env) : [],
+    sortFailure ? opt(buildStatusesAt(coords.host, baseSha, token, env).then((s) => baseResultsOf(s)), NO_BASE) : NO_BASE,
+    sortFailure ? opt(behindOf(coords, baseSha, headSha, token, env), 0) : 0,
+  ]);
+  return { facts: { ...facts, ...baseRes, behindBy: behind, mergeable }, contexts, comments: commentsOf(acts), closed: false };
 }
 
 /** { ok, pr } for a watched Bitbucket Server PR, in the gh snapshot shape collectTriggers reads. Failures are
@@ -412,7 +451,7 @@ export async function prCheckFacts({ prUrl, env = process.env } = {}) {
   const p = parseBitbucketServerPrUrl(prUrl);
   if (!p) return null;
   try {
-    const r = await snapshotFacts(p, p.number, env);
+    const r = await snapshotFacts(p, p.number, env, { comments: false });
     if (!r || r.closed) return null;
     return { items: r.contexts, mergeable: r.facts.mergeable, mergeState: null, reviewDecision: null,
       draft: r.facts.draft === true, base: r.facts.base, baseFailing: r.facts.baseFailing };
