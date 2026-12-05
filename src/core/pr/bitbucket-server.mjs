@@ -345,7 +345,8 @@ async function buildStatusesAt(host, sha, token, env) {
   }
   return [...newest.values()];
 }
-/** Build statuses as GitHub StatusContexts (a status per name, no Job log or re-run — those need comments/jobs APIs). */
+/** Build statuses as GitHub StatusContexts (one per build key, shown by name, else key; no Job log or re-run — those
+ *  need comments/jobs APIs). */
 function statusContexts(statuses, headSha) {
   return (statuses || []).map((s) => ({ __typename: 'StatusContext', type: 'status', context: s.name || s.key || 'build',
     state: STATUS_STATE[s.state] || 'PENDING', description: s.description || null, targetUrl: s.url || null,
