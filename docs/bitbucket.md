@@ -142,7 +142,7 @@ What works on Bitbucket Server:
   already-open PR for the same source+destination branch pair is reused, never duplicated. Draft PRs
   work.
 - **Mark ready / Close** from the run page (draft → ready; decline).
-- **Checks and Watch PR** — the PR card's checks are the commit's build statuses
+- **Checks and Watch PR**: the PR card's checks are the commit's build statuses
   (`/rest/build-status/latest/commits/{sha}`, what Jenkins and other CI tools post), and mergeability is
   the PR's merge check (`…/pull-requests/{id}/merge`). Watch PR follows a Server PR as it does a Cloud
   one: a failed build status or a merge conflict starts a fix run, and **Resolve** works. A PR-level
