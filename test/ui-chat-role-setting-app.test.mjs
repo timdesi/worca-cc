@@ -19,9 +19,9 @@ const menuRow = (d, label) => menuRows(d).find((r) => r.querySelector('.wfv-menu
 const ROLE_TID = 'ask_0000a5ed';
 const ROLE_CARD = {
   target: 'project', projectKey: 'proj-00000001', projectName: 'proj', projectDir: '/tmp/p', workspaceId: null, workspaceName: null, members: null,
-  workflowId: 'wf_default', workflowName: 'Default', guardrailsId: 'normal', brief: 'Add export', title: 'Add export', sourceBranch: '',
+  workflowId: 'wf_shape', workflowName: 'Shaper', guardrailsId: 'normal', brief: 'Add export', title: 'Add export', sourceBranch: '',
   featureBranch: 'worca/add-export', sourceBranchByKey: null, note: '', attachments: [],
-  nudge: { reason: 'decisions', size: 'large', openDecisions: ['Storage engine'], perspectives: ['qa'], estimates: { asIs: null, shaped: null }, asIsAuto: false },
+  shape: { perspectives: ['qa'], size: 'large' },
 };
 const MESSAGES = [
   { id: 'askm_u0000001', threadId: ROLE_TID, seq: 1, role: 'user', blocks: [], status: null, createdAt: 't',
@@ -85,7 +85,7 @@ test('R-arch-5 example in the app: clearing the role in Settings › Chat makes 
   assert.equal(a.rec.answerer.at(-1), 'PUT {"lead":null}');
 
   a.go('chat/new'); await a.settle(12);
-  const tile = await a.until(() => a.doc.querySelector('[data-chat-home] [data-intent="shape"]'));
+  const tile = await a.until(() => a.doc.querySelector('[data-chat-home] [data-card="shape"]'));
   tile.click();
   await a.settle(12);
   assert.equal(a.doc.querySelector('.chat-composer-lead .ask-asker-pick .ask-asker-l')?.textContent, 'Your role', 'the composer');
