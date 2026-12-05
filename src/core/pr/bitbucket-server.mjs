@@ -319,14 +319,16 @@ const STATUS_STATE = { SUCCESSFUL: 'SUCCESS', FAILED: 'FAILURE', INPROGRESS: 'PE
 /** A best-effort read (a missing base or compare answer never fails the snapshot); a 429 is never swallowed. */
 const opt = (promise, fallback) => promise.catch((e) => { if (e?.status === 429) throw e; return fallback; });
 const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
-/** Every PAGE of /rest/build-status/latest/commits/{sha}, then one status per name — the newest update (build tools
- *  re-report a commit; only its latest state matters, like GitLab's latest merged pipeline). */
+/** Every PAGE of /rest/build-status/latest/commits/{sha}, then one status per build `key` — the newest update (build
+ *  tools re-report a commit; only its latest state matters). `key` is the build's identity on Server; `name` is an
+ *  optional display label, so a status without one still counts. Throws on a failed read: the caller decides whether
+ *  that read is best-effort (the base tip) or not (the PR head, where "no statuses" would hide a failure). */
 async function buildStatusesAt(host, sha, token, env) {
   const all = [];
   let start = 0; const seen = new Set();
   for (let guard = 0; guard < 100 && all.length < 10_000; guard++) {
     if (seen.has(start)) break; seen.add(start);
-    const { json } = await opt(request(`https://${host}/rest/build-status/latest/commits/${sha}?start=${start}`, { token, env }), { isLastPage: true, values: [] });
+    const { json } = await request(`https://${host}/rest/build-status/latest/commits/${sha}?start=${start}`, { token, env });
     const values = Array.isArray(json?.values) ? json.values : [];
     all.push(...values);
     if (json?.isLastPage !== false) break;
@@ -336,10 +338,10 @@ async function buildStatusesAt(host, sha, token, env) {
   }
   const newest = new Map();
   for (const s of all) {
-    const name = s?.name;
-    if (!name) continue;
-    const prev = newest.get(name);
-    if (!prev || (s.dateAdded || 0) >= (prev.dateAdded || 0)) newest.set(name, s);
+    const id = s?.key || s?.name;
+    if (!id) continue;
+    const prev = newest.get(id);
+    if (!prev || (s.dateAdded || 0) >= (prev.dateAdded || 0)) newest.set(id, s);
   }
   return [...newest.values()];
 }
@@ -367,11 +369,14 @@ async function behindOf(coords, baseSha, headSha, token, env) {
   const { json } = await request(`${apiRepo(coords, `/compare/commits?from=${enc(baseSha)}&to=${enc(headSha)}&limit=100`)}`, { token, env });
   return Array.isArray(json?.values) ? json.values.length : 0;
 }
-/** The PRs activities feed, paged like listPrs (nextPageStart; start+size on older servers). */
+/** The PR's activities feed, newest first, paged like listPrs (nextPageStart; start+size on older servers), at most
+ *  ACTIVITY_PAGES pages. Watch only counts a comment posted (or edited, which adds a new row on top) after it was
+ *  turned on, so the newest rows are the ones it needs; a long-lived PR no longer costs its whole history per poll. */
+const ACTIVITY_PAGES = 5;
 async function activitiesOf(coords, number, token, env) {
   const out = [];
   let start = 0; const seen = new Set();
-  for (let guard = 0; guard < 10_000 && out.length < 10_000; guard++) {
+  for (let guard = 0; guard < ACTIVITY_PAGES; guard++) {
     if (seen.has(start)) break; seen.add(start);
     const { json } = await request(`${apiRepo(coords, `/pull-requests/${number}/activities?limit=100&start=${start}`)}`, { token, env });
     const values = Array.isArray(json?.values) ? json.values : [];
@@ -384,13 +389,16 @@ async function activitiesOf(coords, number, token, env) {
   return out;
 }
 // A comment's activity row only ever adds text (Server overwrites on edit, bumping `version` and `updatedDate`);
-// GitHub keeps ONE object per PR comment, its version in lastEditedAt — dedupe to the newest per id to match.
+// GitHub keeps ONE object per PR comment, its version in lastEditedAt — dedupe to the newest per id to match. A
+// comment with a DELETED row (`commentAction`) is gone: a withdrawn request never starts a fix run.
 const NO_USER = '(unknown user)';
 function commentsOf(acts) {
   const best = new Map();
+  const deleted = new Set();
   for (const a of acts || []) {
     const c = a?.comment;
     if (!c || !Number.isSafeInteger(c.id) || a?.action !== 'COMMENTED') continue;   // not a comment, or an approval/other
+    if (a.commentAction === 'DELETED') { deleted.add(c.id); continue; }
     const user = c.author?.name || a.user?.name || (c.author?.user && c.author.user.name) || null;
     const item = { databaseId: c.id, body: c.text || '', author: { login: user || NO_USER },
       authorAssociation: 'MEMBER',   // an internal Server repo: anyone who can read it is a member (D3)
@@ -398,27 +406,28 @@ function commentsOf(acts) {
     const prev = best.get(c.id);
     if (!prev || (item.updatedAt || '') >= (prev.updatedAt || '')) best.set(c.id, item);
   }
-  return [...best.values()];
+  return [...best.values()].filter((c) => !deleted.has(c.databaseId));
 }
 
-/** The PR and everything watch/checks read. null on a malformed PR or a fork row. `comments: false` (the checks
- *  card) skips the activities feed. */
+/** The PR and everything watch/checks read. null on a malformed PR (no state, refs or commit id) or a fork row, so a
+ *  fix run never pushes to a repository the PR does not come from. Both commit ids are checked once here before any
+ *  URL is built from them. `comments: false` (the checks card) skips the activities feed. */
 async function snapshotFacts(coords, number, env, { comments: withComments = true } = {}) {
   const token = readBitbucketServerCredentials(env).read;
   const { json } = await request(`${apiRepo(coords, `/pull-requests/${number}`)}`, { token, env });
   const state = STATE[json?.state];
   const branch = json?.fromRef?.id ? json.fromRef.id.replace(/^refs\/heads\//, '') : null;
   const base = json?.toRef?.id ? json.toRef.id.replace(/^refs\/heads\//, '') : null;
-  const headSha = json?.fromRef?.latestCommit || null;
-  if (!state || !branch || !base || !headSha) return null;
-  const baseSha = json?.toRef?.latestCommit || null;
+  const headSha = SHA_RE.test(String(json?.fromRef?.latestCommit || '')) ? json.fromRef.latestCommit : null;
+  if (!state || !branch || !base || !headSha || !ownSource(json, coords)) return null;
+  const baseSha = SHA_RE.test(String(json?.toRef?.latestCommit || '')) ? json.toRef.latestCommit : null;
   const facts = { url: bitbucketServerPrUrl(coords, json.id), state, branch, headSha, base, baseSha,
     author: { login: json?.author?.user?.name || (json?.author && json.author.id) || null },
     draft: json?.draft === true, mergeable: 'UNKNOWN', behindBy: 0,
     baseFailing: [], basePassing: [], basePending: [], baseSettled: true };
   if (state !== 'OPEN') return { facts, contexts: [], comments: [], closed: true };
   const [statuses, mergeable] = await Promise.all([
-    buildStatusesAt(coords.host, headSha, token, env),
+    buildStatusesAt(coords.host, headSha, token, env),   // not best-effort: a failed read fails the snapshot
     mergeableOf(coords, number, headSha, baseSha, token, env),
   ]);
   const contexts = statusContexts(statuses, headSha);

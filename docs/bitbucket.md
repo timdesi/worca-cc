@@ -146,7 +146,9 @@ What works on Bitbucket Server:
   (`/rest/build-status/latest/commits/{sha}`, what Jenkins and other CI tools post), and mergeability is
   the PR's merge check (`…/pull-requests/{id}/merge`). Watch PR follows a Server PR as it does a Cloud
   one: a failed build status or a merge conflict starts a fix run, and **Resolve** works. A PR-level
-  comment counts as a change request only when its author is on the project's trusted reviewers.
+  comment counts as a change request only when its author is on the project's trusted reviewers. Each
+  poll reads the newest 500 rows of the PR's activity feed, which covers every comment posted since
+  Watch was turned on unless a PR gets more than 500 activities between two polls.
 
 What does not work on Bitbucket Server (yet): replying to **comments** and **threads**, reading a
 failed build's **log** or **re-running** it (build statuses link out to the CI tool instead), and

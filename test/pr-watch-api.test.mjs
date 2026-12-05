@@ -176,6 +176,7 @@ test('a Bitbucket Server PR reads its checks and is watchable (bb-server-pr foll
     if (/\/pull-requests\/7$/.test(u)) return ok({ id: 7, state: 'OPEN', version: 1, title: 'T', draft: false,
       fromRef: { id: 'refs/heads/feat/x', latestCommit: 'a'.repeat(40), repository: { slug: 'api', project: { key: 'PROJ' } } },
       toRef: { id: 'refs/heads/main', latestCommit: 'b'.repeat(40) }, author: { user: { name: 'ann' } }, reviewers: [] });
+    if (/\/pull-requests\/7\/merge$/.test(u)) return ok({ canMerge: true, conflicted: false, outcome: 'CLEAN', vetoes: [] });
     if (/rest\/build-status\/latest\/commits\//.test(u)) return ok({ values: [{ state: 'SUCCESSFUL', name: 'CI', key: 'k', url: 'https://j/x', description: 'ok', dateAdded: 1 }], isLastPage: true });
     if (/activities/.test(u)) return ok({ values: [], isLastPage: true });
     if (/compare/.test(u)) return ok({ size: 0, isLastPage: true });
@@ -183,13 +184,14 @@ test('a Bitbucket Server PR reads its checks and is watchable (bb-server-pr foll
   });
   try {
     persistPrState(seeded.id, { url: SERVER, number: 7, state: 'OPEN' });
-    // The checks read is a real Server snapshot now: a passing check, a Watch switch offered and off.
+    // The checks read is a real Server snapshot now: a passing check, the merge check's verdict, a Watch switch
+    // offered and off.
     let r = await fetch(`${base}/api/pr/checks?${new URLSearchParams(scope())}`);
     let out = await r.json();
     assert.equal(r.status, 200, JSON.stringify(out));
     assert.equal(typeof out.checks, 'object');
     assert.equal(out.checks.failed, 0);
-    assert.equal(out.mergeable, 'UNKNOWN');
+    assert.equal(out.mergeable, 'MERGEABLE', 'the card reads the PR merge check');
     assert.equal(out.watch.watching, false);
     // Watch turns on for a Bitbucket Server PR (no more "not supported").
     r = await post('/api/pr/watch', { ...scope(), watch: true });
